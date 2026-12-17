@@ -45,6 +45,15 @@ type Hunspell struct {
 // the FORBIDDENWORD flag. This is not part of Hunspell. nil removes it.
 func (h *Hunspell) SetOverlay(f func(word string) (allowed, forbidden bool)) { h.overlay = f }
 
+// OverlayForm returns the form in which Spell hands a word to the overlay:
+// after the input conversion (ICONV) and without the IGNORE characters.
+func (h *Hunspell) OverlayForm(word string) string {
+	if ws, ok := h.InputConv(word); ok {
+		word = ws
+	}
+	return h.cleanIgnore(word)
+}
+
 // New loads a dictionary. Problems with the files do not stop the loading;
 // they are reported by Errors, the way Hunspell prints them on stderr.
 func New(aff, dic Source, key string) *Hunspell {

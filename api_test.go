@@ -10,6 +10,7 @@ package gohunspell
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
@@ -1420,4 +1421,135 @@ func TestCheckerListWordOutsideEncoding(t *testing.T) {
 			t.Errorf("%q: CheckText(%q) = %q, want %q", aff, text, got, want)
 		}
 	}
+}
+
+// The dictionary looks a word up after its input conversion (ICONV) and
+// without its IGNORE characters. The words of the lists are looked up in the
+// same form, so that a list word matches in every spelling the dictionary
+// takes for the same, in front of dots and between break points, too.
+func TestCheckerListWordsInDictionaryForm(t *testing.T) {
+	// a typographic apostrophe in the list, and a decomposed accent (a +
+	// U+0300), which the eye cannot tell from the composed one
+	aff := "SET UTF-8\nWORDCHARS .-’'\nICONV 2\nICONV ’ '\nICONV a\u0300 à\n"
+	d, c := checkerFor(t, aff, "3\nhouse\nand\ncan't\n", []string{"O’Reilly", "voila\u0300x"}, []string{"can’t"})
+	if !d.Spell("can’t") {
+		t.Fatal("Dictionary.Spell(can’t) = false")
+	}
+	spellAll(t, c, map[string]bool{
+		"O’Reilly": true, "O’Reilly.": true, "O’Reilly-house": true, "house-O’Reilly.": true,
+		"O'Reilly": true, "O'Reilly.": true, "O'Reilly-house": true, "O’REILLY.": true,
+		"voilàx": true, "voilàx.": true, "voila\u0300x.": true, "house-voilàx": true,
+		"O’Reily.": false, "voilax.": false,
+		// a forbidden word is forbidden in both spellings
+		"can’t": false, "can't": false, "can’t.": false, "can't.": false, "house-can't": false,
+	})
+	if got := misspelled(c, "House O’Reilly. And O'Reilly-house, can't. voilàx."); !reflect.DeepEqual(got, []string{"can't."}) {
+		t.Errorf("CheckText = %q", got)
+	}
+	// the list keeps the words as they were added
+	if got := c.Suggest("O’Reily"); !slices.Contains(got, "O’Reilly") {
+		t.Errorf("Suggest(O’Reily) = %q", got)
+	}
+
+	// IGNORE characters
+	_, c = checkerFor(t, "SET UTF-8\nWORDCHARS .-\nIGNORE x\n", "2\nhouse\nand\n", []string{"gox"}, []string{"trxee"})
+	spellAll(t, c, map[string]bool{
+		"gox": true, "gox.": true, "gox-house": true, "go": true, "go.": true, "gxox-house": true,
+		"trxee": false, "trxee.": false, "tree": false, "house-tree": false, "goo.": false,
+	})
+}
+
+// The checker follows the changes of its lists, and a list serves checkers
+// of different dictionaries.
+func TestCheckerListChangesAndSharedLists(t *testing.T) {
+	const dic = "2\nhouse\nand\n"
+	wl := &WordList{}
+	wl.Add("O’Reilly")
+	conv, err := OpenBytes([]byte("SET UTF-8\nWORDCHARS .-’'\nICONV 1\nICONV ’ '\n"), []byte(dic))
+	if err != nil {
+		t.Fatal(err)
+	}
+	plain, err := OpenBytes([]byte("SET UTF-8\nWORDCHARS .-’'\n"), []byte(dic))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c1, c2 := NewChecker(conv, wl), NewChecker(plain, wl)
+	// only the dictionary with the input conversion takes the apostrophes
+	// for the same
+	spellAll(t, c1, map[string]bool{"O’Reilly.": true, "O'Reilly.": true})
+	spellAll(t, c2, map[string]bool{"O’Reilly.": true, "O'Reilly.": false})
+
+	// changes after the first check
+	wl.Add("gopher’s")
+	spellAll(t, c1, map[string]bool{"gopher's.": true, "gopher’s-house": true})
+	wl.Forbid("O’Reilly")
+	spellAll(t, c1, map[string]bool{"O’Reilly.": false, "O'Reilly.": false, "gopher's.": true})
+	spellAll(t, c2, map[string]bool{"O’Reilly.": false})
+	wl.Add("O’Reilly")
+	spellAll(t, c1, map[string]bool{"O’Reilly.": true, "O'Reilly.": true})
+
+	// lists added and removed
+	doc := &WordList{}
+	doc.Add("Kubernetes")
+	c1.AddWordList(doc)
+	spellAll(t, c1, map[string]bool{"Kubernetes.": true, "O'Reilly.": true})
+	c1.RemoveWordList(doc)
+	spellAll(t, c1, map[string]bool{"Kubernetes.": false, "O'Reilly.": true})
+	c1.RemoveWordList(wl)
+	spellAll(t, c1, map[string]bool{"O'Reilly.": false, "house.": true})
+	doc.Add("gopher")
+	c1.AddWordList(doc)
+	spellAll(t, c1, map[string]bool{"Kubernetes.": true, "gopher-house": true})
+}
+
+// Checks of a checker, checks of its dictionary and changes of the lists run
+// at the same time: the dictionary never sees the word lists, and the checker
+// sees each change. Run with -race.
+func TestCheckerConcurrentUse(t *testing.T) {
+	d, err := OpenBytes([]byte("SET UTF-8\nWORDCHARS .-’'\nICONV 1\nICONV ’ '\n"), []byte("2\nhouse\nand\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wl := &WordList{}
+	wl.Add("Kubernetes")
+	wl.Add("O’Reilly")
+	c := NewChecker(d, wl)
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 300; j++ {
+				switch i % 4 {
+				case 0:
+					if !c.Spell("Kubernetes-house.") || !c.Spell("O'Reilly.") {
+						t.Error("Checker.Spell = false")
+						return
+					}
+				case 1:
+					if d.Spell("Kubernetes.") || !d.Spell("house.") {
+						t.Error("the dictionary sees the word lists")
+						return
+					}
+				case 2:
+					if got := misspelled(c, "house Kubernetes. and O’Reilly-house"); got != nil {
+						t.Errorf("CheckText = %q", got)
+						return
+					}
+				case 3:
+					word := fmt.Sprint("word", i, "x", j)
+					wl.Add(word)
+					if !c.Spell(word + ".") {
+						t.Errorf("Checker.Spell(%q) = false", word+".")
+						return
+					}
+					doc := &WordList{}
+					c.AddWordList(doc)
+					c.Spell("house")
+					c.RemoveWordList(doc)
+				}
+			}
+		}()
+	}
+	wg.Wait()
 }

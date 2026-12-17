@@ -202,6 +202,13 @@ is decided by the list alone, and a trailing hyphen is set aside for the
 lookup (`gohunspell-` in `gohunspell- and Go-based`), while the dictionary
 accepts `word-` only by an affix rule or a break pattern.
 
+The words of a list pass the input conversion of the dictionary (`ICONV`)
+and lose its `IGNORE` characters, like the words of a text. So a list word
+matches in every spelling the dictionary takes for the same: with `ICONV ’ '`
+the list word `O’Reilly` also allows `O'Reilly`, `O’Reilly.` and
+`O’Reilly-based`. `Words` and the suggestions return the list words as they
+were added.
+
 A list may hold words the encoding of the dictionary has no characters for,
 such as `Dvořák` with an ISO8859-1 dictionary. The dictionary itself rejects
 every word of that kind, but it decides the rest of a word around a list

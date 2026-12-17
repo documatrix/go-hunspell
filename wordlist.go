@@ -64,6 +64,26 @@ type WordList struct {
 	mu        sync.RWMutex
 	allowed   map[string]struct{}
 	forbidden map[string]struct{}
+	gen       uint64 // counts the changes of the list
+}
+
+// entries returns the words of the list and its change counter.
+func (wl *WordList) entries() (allowed, forbidden []string, gen uint64) {
+	wl.mu.RLock()
+	defer wl.mu.RUnlock()
+	for w := range wl.allowed {
+		allowed = append(allowed, w)
+	}
+	for w := range wl.forbidden {
+		forbidden = append(forbidden, w)
+	}
+	return allowed, forbidden, wl.gen
+}
+
+func (wl *WordList) generation() uint64 {
+	wl.mu.RLock()
+	defer wl.mu.RUnlock()
+	return wl.gen
 }
 
 // NewWordList reads a word list: one word per line, lines starting with #
@@ -171,6 +191,7 @@ func (wl *WordList) Add(word string) {
 	}
 	wl.allowed[word] = struct{}{}
 	delete(wl.forbidden, word)
+	wl.gen++
 }
 
 // Forbid forbids a word.
@@ -182,6 +203,7 @@ func (wl *WordList) Forbid(word string) {
 	}
 	wl.forbidden[word] = struct{}{}
 	delete(wl.allowed, word)
+	wl.gen++
 }
 
 // HasWord reports whether the word is allowed by the list.
@@ -221,9 +243,56 @@ func (wl *WordList) Words() []string {
 // vocabulary and the words of one document. The word lists can be added and
 // removed at any time; the dictionary itself is not changed.
 type Checker struct {
-	dict  *Dictionary
-	mu    sync.RWMutex
-	lists []*WordList
+	dict   *Dictionary
+	mu     sync.RWMutex
+	lists  []*WordList
+	cmu    sync.Mutex
+	copies map[*WordList]*sanitizedList // guarded by cmu
+}
+
+// sanitizedList is the copy of a word list a checker looks words up in. It
+// holds the words in the form the dictionary looks words up: in its
+// encoding, after its input conversion (ICONV) and without its IGNORE
+// characters. So a list word matches a word of a text in every spelling the
+// dictionary takes for the same, such as a typographic and an ASCII
+// apostrophe. The list itself keeps the words as they were added: it may
+// belong to checkers of other dictionaries, and its words are suggested as
+// they are. The words the encoding cannot hold are left out (see standIns).
+type sanitizedList struct {
+	gen                uint64
+	allowed, forbidden map[string]struct{}
+}
+
+// sanitized returns the sanitized copies of the lists, built again for the
+// lists that have changed. The caller holds the lock of the dictionary.
+func (c *Checker) sanitized(lists []*WordList) []*sanitizedList {
+	c.cmu.Lock()
+	defer c.cmu.Unlock()
+	res := make([]*sanitizedList, len(lists))
+	for i, wl := range lists {
+		sl := c.copies[wl]
+		if sl == nil || sl.gen != wl.generation() {
+			allowed, forbidden, gen := wl.entries()
+			sl = &sanitizedList{gen: gen, allowed: c.sanitize(allowed), forbidden: c.sanitize(forbidden)}
+			if c.copies == nil {
+				c.copies = map[*WordList]*sanitizedList{}
+			}
+			c.copies[wl] = sl
+		}
+		res[i] = sl
+	}
+	return res
+}
+
+// sanitize returns the words in the form the dictionary looks words up.
+func (c *Checker) sanitize(words []string) map[string]struct{} {
+	res := make(map[string]struct{}, len(words))
+	for _, w := range words {
+		if enc, ok := c.dict.in(w); ok {
+			res[c.dict.h.OverlayForm(enc)] = struct{}{}
+		}
+	}
+	return res
 }
 
 // NewChecker returns a checker of the dictionary with the given word lists.
@@ -248,6 +317,9 @@ func (c *Checker) RemoveWordList(wl *WordList) {
 	for i, l := range c.lists {
 		if l == wl {
 			c.lists = append(c.lists[:i], c.lists[i+1:]...)
+			c.cmu.Lock()
+			delete(c.copies, wl)
+			c.cmu.Unlock()
 			return
 		}
 	}
@@ -259,14 +331,12 @@ func (c *Checker) snapshot() []*WordList {
 	return append([]*WordList(nil), c.lists...)
 }
 
-// listVerdict reports whether a word list decides the word: forbidden words
-// lose, then allowed words win. The capitalized and upper case forms of an
-// allowed lower case word are allowed, too.
-func listVerdict(lists []*WordList, word string) (correct, decided bool) {
-	for _, wl := range lists {
-		if wl.IsForbidden(word) {
-			return false, true
-		}
+// formVerdict is the verdict of the word lists on a word as it is written:
+// forbidden words lose, then allowed words win. The capitalized and upper
+// case forms of an allowed lower case word are allowed, too.
+func formVerdict(lists []*WordList, word string) (correct, decided bool) {
+	if forbidden(lists, word) {
+		return false, true
 	}
 	for _, form := range caseForms(word) {
 		for _, wl := range lists {
@@ -276,6 +346,132 @@ func listVerdict(lists []*WordList, word string) (correct, decided bool) {
 		}
 	}
 	return false, false
+}
+
+// overlay is the lookup of the word lists the dictionary consults in front
+// of its entries. The dictionary asks with a word in its own form, so the
+// lookup takes the list words in that form (see sanitizedList). A trailing
+// hyphen is set aside: the dictionary accepts "word-" only by an affix rule
+// or a break pattern, and a list word has neither.
+func (c *Checker) overlay(lists []*sanitizedList) func(word string) (allowed, forbidden bool) {
+	return func(word string) (bool, bool) {
+		for {
+			for _, sl := range lists {
+				if _, ok := sl.forbidden[word]; ok {
+					return false, true
+				}
+			}
+			for _, sl := range lists {
+				if _, ok := sl.allowed[word]; ok {
+					return true, false
+				}
+			}
+			bare := strings.TrimRight(word, "-")
+			if bare == word || bare == "" {
+				return false, false
+			}
+			word = bare
+		}
+	}
+}
+
+// check decides a word, or a word of a text, with the word lists and the
+// dictionary. The word as it is written decides first; then the dictionary
+// checks it with the word lists in front of its entries, so that it treats
+// their words like its own: before trailing dots, between break points
+// (BREAK) and after its input conversion (ICONV), which the list words pass
+// as well (see sanitizedList). The dictionary cannot take a word its
+// encoding lacks a character of, so the list words of that kind go to it as
+// stand-ins (see standIns).
+func (c *Checker) check(lists []*WordList, word string, token bool) bool {
+	d := c.dict
+	if len(lists) == 0 {
+		if token {
+			d.mu.Lock()
+			defer d.mu.Unlock()
+			return d.tokenResult(word).Correct
+		}
+		return d.Spell(word)
+	}
+	if correct, decided := formVerdict(lists, word); decided {
+		return correct
+	}
+	standIn := false
+	if _, ok := d.in(word); !ok {
+		// the dictionary cannot hold the word: put stand-ins in the place
+		// of the list words which its encoding lacks, so that it decides
+		// the rest of the word (dots, break points) as usual
+		word, standIn = standIns(d, lists, word)
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	overlay := c.overlay(c.sanitized(lists))
+	if standIn {
+		lookup := overlay
+		overlay = func(w string) (bool, bool) {
+			switch strings.TrimRight(w, "-") {
+			case allowedStandIn:
+				return true, false
+			case forbiddenStandIn:
+				return false, true
+			}
+			return lookup(w)
+		}
+	}
+	d.h.SetOverlay(overlay)
+	defer d.h.SetOverlay(nil)
+	if token {
+		return d.tokenResult(word).Correct
+	}
+	w, ok := d.in(word)
+	return ok && d.check(w).Correct
+}
+
+// The stand-ins are control characters: every encoding has them, no word
+// has them, and they have no case.
+const (
+	allowedStandIn   = "\x1a"
+	forbiddenStandIn = "\x1b"
+)
+
+// standIns replaces the list words in word which the dictionary encoding
+// cannot hold, in the forms a text may have them (as written, capitalized,
+// upper case), the longest first.
+func standIns(d *Dictionary, lists []*WordList, word string) (string, bool) {
+	type found struct{ form, standIn string }
+	var all []found
+	if strings.ContainsAny(word, allowedStandIn+forbiddenStandIn) {
+		return word, false
+	}
+	add := func(w, standIn string) {
+		for _, form := range []string{w, capitalize(w), strings.ToUpper(w)} {
+			if !strings.Contains(word, form) {
+				continue
+			}
+			if _, ok := d.in(w); ok {
+				return
+			}
+			all = append(all, found{form, standIn})
+		}
+	}
+	for _, wl := range lists {
+		wl.mu.RLock()
+		for w := range wl.forbidden {
+			add(w, forbiddenStandIn)
+		}
+		for w := range wl.allowed {
+			add(w, allowedStandIn)
+		}
+		wl.mu.RUnlock()
+	}
+	sortStable(all, func(a, b found) bool {
+		return len(a.form) > len(b.form) || (len(a.form) == len(b.form) && a.standIn > b.standIn)
+	})
+	res := word
+	for _, f := range all {
+		res = strings.ReplaceAll(res, f.form, f.standIn)
+	}
+	return res, res != word
 }
 
 // caseForms returns the word and the forms of it a word list entry may
@@ -301,12 +497,10 @@ func capitalize(s string) string {
 }
 
 // Spell reports whether a word is correct: forbidden by a word list, allowed
-// by a word list, or else as the dictionary decides.
+// by a word list, or else as the dictionary decides. The dictionary looks
+// the words of the lists up like its own entries.
 func (c *Checker) Spell(word string) bool {
-	if ok, decided := listVerdict(c.snapshot(), word); decided {
-		return ok
-	}
-	return c.dict.Spell(word)
+	return c.check(c.snapshot(), word, false)
 }
 
 // Suggest returns the dictionary's suggestions without the forbidden words,
@@ -316,7 +510,7 @@ func (c *Checker) Suggest(word string) []string {
 	var res []string
 	seen := map[string]bool{word: true}
 	for _, s := range c.dict.Suggest(word) {
-		if forbidden(lists, s) || seen[s] {
+		if forbidden(lists, s) || seen[s] || (c.dict.Spell(s) && !c.check(lists, s, false)) {
 			continue
 		}
 		seen[s] = true
@@ -405,17 +599,11 @@ func (c *Checker) CheckText(text string, opts ...TextOption) []Misspelling {
 	for _, opt := range opts {
 		opt(&o)
 	}
-	lists := c.snapshot()
 	d := c.dict
+	lists := c.snapshot()
 	var res []Misspelling
 	d.tokenize(text, o, func(t Token) {
-		ok, decided := listVerdict(lists, t.Word)
-		if !decided {
-			d.mu.Lock()
-			ok = d.checkToken(t.Word)
-			d.mu.Unlock()
-		}
-		if ok {
+		if c.check(lists, t.Word, true) {
 			return
 		}
 		m := Misspelling{Token: t}

@@ -10,6 +10,7 @@ package gohunspell
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
@@ -982,4 +983,573 @@ func TestCheckerSuggestAndText(t *testing.T) {
 	if !c.Spell("Kubernetes") {
 		t.Error("RemoveWordList of an unknown list")
 	}
+}
+
+// misspelled returns the words CheckText reports.
+func misspelled(c *Checker, text string) []string {
+	var res []string
+	for _, m := range c.CheckText(text) {
+		res = append(res, m.Word)
+	}
+	return res
+}
+
+// The tokenizer keeps the dots and hyphens of a word if the dictionary lists
+// them as word characters. The word lists decide such a word like the
+// dictionary does: without its trailing dots and hyphens, and by its parts
+// at the break points.
+func TestCheckerDotsAndBreaks(t *testing.T) {
+	const dic = "4\nhouse\ntree\nand\netc.\n"
+	list := func() *WordList {
+		wl := &WordList{}
+		wl.Add("Kubernetes")
+		wl.Add("gopher")
+		wl.Forbid("tree")
+		return wl
+	}
+	tests := []struct {
+		name string
+		aff  string
+		text map[string][]string
+	}{
+		{
+			name: "default breaks",
+			aff:  "SET UTF-8\nWORDCHARS .-\n",
+			text: map[string][]string{
+				// allowed words in front of dots and hyphens
+				"house Kubernetes house":            nil,
+				"house Kubernetes. House":           nil,
+				"house (Kubernetes.) house":         nil,
+				"house Kubernetes... house":         nil,
+				"house Gopher. GOPHER.":             nil,
+				"Kubernetes- and house":             nil,
+				"house -Kubernetes house":           nil,
+				"Kubernetes-house house-Kubernetes": nil,
+				"house-Kubernetes-gopher. and":      nil,
+				// the dictionary still decides the other words
+				"house. etc. and house-and": nil,
+				"huose. Kubernets. and":     {"huose.", "Kubernets."},
+				"Kubernetes-huose and":      {"Kubernetes-huose"},
+				// forbidden words in front of dots and hyphens, and as parts
+				"house tree house":      {"tree"},
+				"house tree. House":     {"tree."},
+				"house (tree.) house":   {"tree."},
+				"house tree... house":   {"tree..."},
+				"tree- and house":       {"tree-"},
+				"tree-house house-tree": {"tree-house", "house-tree"},
+				"Kubernetes-tree and":   {"Kubernetes-tree"},
+			},
+		},
+		{
+			// the patterns of the German dictionaries: no patterns for the
+			// begin and the end of a word, and the dot as break point
+			name: "breaks of the affix file",
+			aff:  "SET UTF-8\nWORDCHARS .-\nBREAK 2\nBREAK -\nBREAK .\n",
+			text: map[string][]string{
+				"house Kubernetes. House":     nil,
+				"Kubernetes- and house":       nil,
+				"Kubernetes-house and":        nil,
+				"house.Kubernetes and":        nil,
+				"house tree. House":           {"tree."},
+				"tree- and house":             {"tree-"},
+				"house.tree and":              {"house.tree"},
+				"house-tree. and":             {"house-tree."},
+				"huose. and Kubernetes.huose": {"huose.", "Kubernetes.huose"},
+			},
+		},
+	}
+	for _, tt := range tests {
+		d, err := OpenBytes([]byte(tt.aff), []byte(dic))
+		if err != nil {
+			t.Fatal(err)
+		}
+		c := NewChecker(d, list())
+		for text, want := range tt.text {
+			if got := misspelled(c, text); !reflect.DeepEqual(got, want) {
+				t.Errorf("%s: CheckText(%q) = %q, want %q", tt.name, text, got, want)
+			}
+		}
+		for word, want := range map[string]bool{
+			"Kubernetes.": true, "Kubernetes-": true, "Kubernetes-house": true, "Kubernets.": false,
+			"tree.": false, "tree-": false, "house-tree": false, "house.": true,
+		} {
+			if got := c.Spell(word); got != want {
+				t.Errorf("%s: Checker.Spell(%q) = %v", tt.name, word, got)
+			}
+		}
+		// without word lists the dictionary decides alone
+		plain := NewChecker(d)
+		for text := range tt.text {
+			var want []string
+			for _, m := range d.CheckText(text) {
+				want = append(want, m.Word)
+			}
+			if got := misspelled(plain, text); !reflect.DeepEqual(got, want) {
+				t.Errorf("%s: CheckText(%q) without word lists = %q, want %q", tt.name, text, got, want)
+			}
+		}
+	}
+
+	// the word as it is decides before the word without its dots
+	d, err := OpenBytes([]byte("SET UTF-8\nWORDCHARS .-\n"), []byte(dic))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wl := &WordList{}
+	wl.Add("abbr.")
+	wl.Forbid("abbr")
+	wl.Forbid("and.")
+	wl.Add("...")
+	c := NewChecker(d, wl)
+	if got, want := misspelled(c, "abbr. house abbr and. and ... house"), []string{"abbr", "and."}; !reflect.DeepEqual(got, want) {
+		t.Errorf("CheckText with exact entries = %q, want %q", got, want)
+	}
+}
+
+func checkerFor(t testing.TB, aff, dic string, allow, forbid []string) (*Dictionary, *Checker) {
+	t.Helper()
+	d, err := OpenBytes([]byte(aff), []byte(dic))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wl := &WordList{}
+	for _, w := range allow {
+		wl.Add(w)
+	}
+	for _, w := range forbid {
+		wl.Forbid(w)
+	}
+	return d, NewChecker(d, wl)
+}
+
+func TestCheckerKeepsForbiddenDictionaryWord(t *testing.T) {
+	d, c := checkerFor(t, "SET UTF-8\nWORDCHARS .-\nFORBIDDENWORD X\n",
+		"5\nhouse\ntree\ntree-house/X\ngarden\ngarden-house\n", []string{"Kubernetes"}, nil)
+	d.Remove("garden-house")
+	for _, word := range []string{"tree-house", "garden-house"} {
+		if d.Spell(word) {
+			t.Fatalf("Dictionary.Spell(%q) = true", word)
+		}
+		if c.Spell(word) {
+			t.Errorf("Checker.Spell(%q) = true", word)
+		}
+	}
+	if got, want := misspelled(c, "house tree-house garden-house house-tree"), []string{"tree-house", "garden-house"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("CheckText = %q, want %q", got, want)
+	}
+}
+
+func TestCheckerDictionaryEntryWithBreakPoint(t *testing.T) {
+	_, c := checkerFor(t, "SET UTF-8\nWORDCHARS .-\n", "4\ne-mail\nco-op\nmail\nhouse\n", nil, []string{"co", "mail"})
+	for word, want := range map[string]bool{
+		"e-mail": true, "co-op": true, "E-mail": true, "e-mail.": true,
+		"mail": false, "house-mail": false, "mail-house": false,
+	} {
+		if got := c.Spell(word); got != want {
+			t.Errorf("Checker.Spell(%q) = %v", word, got)
+		}
+	}
+	if got, want := misspelled(c, "house e-mail house-mail"), []string{"house-mail"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("CheckText = %q, want %q", got, want)
+	}
+}
+
+func TestCheckerBreakPatternsOfWordEnds(t *testing.T) {
+	d, c := checkerFor(t, "SET UTF-8\nBREAK 2\nBREAK ^'\nBREAK '$\n", "4\nrock'n'roll\nn\nhouse\ntree\n", nil, []string{"n", "tree"})
+	for word, want := range map[string]bool{
+		"rock'n'roll": true, "'rock'n'roll": true, "rock'n'roll'": true,
+		"'house": true, "house'": true, "'tree": false, "tree'": false,
+	} {
+		if word != "'tree" && word != "tree'" && !d.Spell(word) {
+			t.Fatalf("Dictionary.Spell(%q) = false", word)
+		}
+		if got := c.Spell(word); got != want {
+			t.Errorf("Checker.Spell(%q) = %v", word, got)
+		}
+	}
+}
+
+func TestCheckerAllowedPartWithDot(t *testing.T) {
+	_, c := checkerFor(t, "SET UTF-8\nWORDCHARS .-\n", "2\nhouse\nabbr\n", []string{"abbr."}, []string{"abbr"})
+	for word, want := range map[string]bool{
+		"abbr.": true, "abbr.-house": true,
+		"abbr": false, "house-abbr": false, "abbr-house": false,
+		// the dictionary sets the dot at the end aside before it breaks the word
+		"house-abbr.": false,
+	} {
+		if got := c.Spell(word); got != want {
+			t.Errorf("Checker.Spell(%q) = %v", word, got)
+		}
+	}
+}
+
+func TestCheckerForbiddenWordAndDictionaryAbbreviation(t *testing.T) {
+	_, c := checkerFor(t, "SET UTF-8\nWORDCHARS .-\n", "3\nhouse\netc.\ntree\n", nil, []string{"etc", "tree"})
+	for word, want := range map[string]bool{"etc.": true, "etc": false, "tree.": false} {
+		if got := c.Spell(word); got != want {
+			t.Errorf("Checker.Spell(%q) = %v", word, got)
+		}
+	}
+	if got, want := misspelled(c, "house etc. tree. house"), []string{"tree."}; !reflect.DeepEqual(got, want) {
+		t.Errorf("CheckText = %q, want %q", got, want)
+	}
+}
+
+func TestCheckerManyBreakPoints(t *testing.T) {
+	_, c := checkerFor(t, "SET UTF-8\nWORDCHARS .-\n", "1\nhouse\n", []string{"Kubernetes"}, nil)
+	for word, want := range map[string]bool{
+		"house-house-house-house-xq-house-house-house-house-house": false,
+		"house-Kubernetes-house-house-Kubernetes-house":            true,
+	} {
+		if got := c.Spell(word); got != want {
+			t.Errorf("Checker.Spell(%q) = %v", word, got)
+		}
+	}
+}
+
+// A word the dictionary rejects is only correct by its parts if a word list
+// takes part in the decision: where the dictionary alone decides all parts,
+// it has decided the word as well.
+func TestCheckerKeepsVerdictOfDictionaryOnParts(t *testing.T) {
+	list := func() *WordList {
+		wl := &WordList{}
+		wl.Add("Kubernetes")
+		return wl
+	}
+	tests := []struct {
+		name    string
+		aff     string
+		dic     string
+		wrong   []string
+		correct []string
+	}{
+		{
+			// the entry is flagged to be reported, its parts are words
+			name:    "word the dictionary warns about",
+			aff:     "SET UTF-8\nWORDCHARS .-\nWARN W\nFORBIDWARN\n",
+			dic:     "3\nfoo-bar/W\nfoo\nbar\n",
+			wrong:   []string{"foo-bar"},
+			correct: []string{"foo", "bar", "foo-Kubernetes", "Kubernetes-bar", "foo-Kubernetes-bar"},
+		},
+		{
+			// the dictionary breaks the word without its trailing dot, and
+			// "etc" is no word without it
+			name:    "abbreviation behind a break point",
+			aff:     "SET UTF-8\nWORDCHARS .-\n",
+			dic:     "2\netc.\nhouse\n",
+			wrong:   []string{"house-etc.", "house-huose", "huose-Kubernetes"},
+			correct: []string{"etc.", "house-house", "house-Kubernetes.", "Kubernetes-house-house"},
+		},
+	}
+	for _, tt := range tests {
+		d, err := OpenBytes([]byte(tt.aff), []byte(tt.dic))
+		if err != nil {
+			t.Fatal(err)
+		}
+		c := NewChecker(d, list())
+		for _, word := range tt.wrong {
+			if c.Spell(word) {
+				t.Errorf("%s: Checker.Spell(%q) = true", tt.name, word)
+			}
+			if got := misspelled(c, "Kubernetes "+word+" Kubernetes"); !reflect.DeepEqual(got, []string{word}) {
+				t.Errorf("%s: CheckText with %q = %q", tt.name, word, got)
+			}
+		}
+		for _, word := range tt.correct {
+			if !c.Spell(word) {
+				t.Errorf("%s: Checker.Spell(%q) = false", tt.name, word)
+			}
+			if got := misspelled(c, "Kubernetes "+word+" Kubernetes"); got != nil {
+				t.Errorf("%s: CheckText with %q = %q", tt.name, word, got)
+			}
+		}
+	}
+}
+
+// The dictionary takes a typographic apostrophe and the &apos; entity of a
+// text for an ASCII apostrophe. What the checker asks the dictionary about
+// such a word (is it a compound, is it forbidden) has to take them the same
+// way.
+func TestCheckerApostrophesAndBreakPoints(t *testing.T) {
+	for _, set := range []string{"UTF-8", "ISO8859-1"} {
+		aff := "SET " + set + "\nWORDCHARS -'\nFORBIDDENWORD X\n"
+
+		// a part of the compound is forbidden by the word list
+		_, c := checkerFor(t, aff, "3\no'clock\nmail\nhouse\n", nil, []string{"mail"})
+		text := "house o'clock-mail o’clock-mail house-o’clock"
+		if got, want := misspelled(c, text), []string{"o'clock-mail", "o’clock-mail"}; !reflect.DeepEqual(got, want) {
+			t.Errorf("%s: CheckText(%q) = %q, want %q", set, text, got, want)
+		}
+		text = "<p>house o&apos;clock-mail house-o&apos;clock</p>"
+		var got []string
+		for _, m := range c.CheckText(text, WithFormat(XML)) {
+			got = append(got, m.Word)
+		}
+		if want := []string{"o&apos;clock-mail"}; !reflect.DeepEqual(got, want) {
+			t.Errorf("%s: CheckText(%q) = %q, want %q", set, text, got, want)
+		}
+
+		// the dictionary forbids the word, the word list allows a part of it
+		d, c := checkerFor(t, aff, "4\no'clock-mail/X\no'clock\nmail\nhouse\n", []string{"mail"}, nil)
+		text = "house o'clock-mail o’clock-mail mail-o’clock"
+		var want []string
+		for _, m := range d.CheckText(text) {
+			want = append(want, m.Word)
+		}
+		if len(want) != 2 {
+			t.Fatalf("%s: Dictionary.CheckText(%q) = %q", set, text, want)
+		}
+		if got := misspelled(c, text); !reflect.DeepEqual(got, want) {
+			t.Errorf("%s: CheckText(%q) = %q, want %q", set, text, got, want)
+		}
+	}
+}
+
+func spellAll(t *testing.T, c *Checker, want map[string]bool) {
+	t.Helper()
+	for word, w := range want {
+		if got := c.Spell(word); got != w {
+			t.Errorf("Checker.Spell(%q) = %v", word, got)
+		}
+	}
+}
+
+func TestCheckerDictionaryEntryInsideBrokenWord(t *testing.T) {
+	d, c := checkerFor(t, "SET UTF-8\nWORDCHARS .-\n", "3\ne-mail\nmail\nhouse\n", nil, []string{"mail"})
+	for _, w := range []string{"e-mail-house", "house-e-mail", "e-mail-", "-e-mail"} {
+		if !d.Spell(w) {
+			t.Fatalf("Dictionary.Spell(%q) = false", w)
+		}
+	}
+	spellAll(t, c, map[string]bool{
+		"e-mail-house": true, "house-e-mail": true, "e-mail-": true, "-e-mail": true,
+		"house-mail": false, "mail-e-mail": false, "e-mail-mail": false,
+	})
+}
+
+func TestCheckerForbiddenPartWithApostrophe(t *testing.T) {
+	d, c := checkerFor(t, "SET UTF-8\nWORDCHARS -’'\n", "4\nhouse's\ntree\nhouse\nand\n", nil, []string{"tree"})
+	for _, text := range []string{"tree-house's and", "tree-house’s and"} {
+		if got := d.CheckText(text); len(got) != 0 {
+			t.Fatalf("Dictionary.CheckText(%q) = %v", text, got)
+		}
+		if got := misspelled(c, text); len(got) != 1 {
+			t.Errorf("CheckText(%q) = %q", text, got)
+		}
+	}
+}
+
+func TestCheckerDictionaryAbbreviationWithTrailingDots(t *testing.T) {
+	d, c := checkerFor(t, "SET UTF-8\nWORDCHARS .-\n", "2\nhouse\netc.\n", nil, []string{"etc"})
+	for _, w := range []string{"etc..", "etc.-", "etc.-house"} {
+		if !d.Spell(w) {
+			t.Fatalf("Dictionary.Spell(%q) = false", w)
+		}
+	}
+	spellAll(t, c, map[string]bool{"etc.": true, "etc..": true, "etc.-": true, "etc.-house": true, "etc": false, "etc-house": false})
+}
+
+func TestCheckerSuggestsOnlyCorrectWords(t *testing.T) {
+	_, c := checkerFor(t, "SET UTF-8\nWORDCHARS .-\nTRY esianrtolcdugmphbyfvkwz\n", "3\nhouse\ntree\nand\n", nil, []string{"tree"})
+	for _, word := range []string{"tree-huose", "tre-house"} {
+		sugs := c.Suggest(word)
+		t.Logf("Suggest(%q) = %q", word, sugs)
+		for _, s := range sugs {
+			if !c.Spell(s) {
+				t.Errorf("Suggest(%q) offers %q, which Spell rejects", word, s)
+			}
+		}
+	}
+}
+
+func TestCheckerAllowedWordAtBreakPatternOfWordEnds(t *testing.T) {
+	d, c := checkerFor(t, "SET UTF-8\nWORDCHARS '\nBREAK 2\nBREAK ^'\nBREAK '$\n", "1\nhouse\n", []string{"Kubernetes"}, nil)
+	if !d.Spell("'house'") {
+		t.Fatal("Dictionary.Spell('house') = false")
+	}
+	spellAll(t, c, map[string]bool{"'Kubernetes'": true, "'Kubernetes": true, "Kubernetes'": true, "'Kubernets'": false})
+}
+
+func TestCheckerInputConversionWholeWord(t *testing.T) {
+	d, c := checkerFor(t, "SET UTF-8\nWORDCHARS ’'\nICONV 1\nICONV ’ '\n", "2\ndon't\nhouse\n", []string{"gopher's"}, []string{"don't"})
+	if !d.Spell("don’t") {
+		t.Fatal("Dictionary.Spell(don’t) = false")
+	}
+	spellAll(t, c, map[string]bool{"don't": false, "don’t": false, "gopher's": true, "gopher’s": true})
+}
+
+func TestCheckerInputConversionBreakPoint(t *testing.T) {
+	_, c := checkerFor(t, "SET UTF-8\nWORDCHARS ’'\nICONV 1\nICONV ’ '\nBREAK 2\nBREAK ^'\nBREAK '$\n", "2\ntree\nhouse\n", nil, []string{"tree"})
+	spellAll(t, c, map[string]bool{"tree'": false, "tree’": false, "house’": true})
+}
+
+// An 8-bit dictionary cannot take a word its encoding lacks a character of.
+// The list words of that kind still get their dots, hyphens and break points
+// decided by the dictionary, like the list words it can take.
+func TestCheckerListWordOutsideEncoding(t *testing.T) {
+	for _, aff := range []string{
+		"SET ISO8859-1\nWORDCHARS .-’'\n",
+		"SET ISO8859-1\nWORDCHARS .-’'\nBREAK 2\nBREAK -\nBREAK .\n",
+		"SET UTF-8\nWORDCHARS .-’'\n",
+	} {
+		d, c := checkerFor(t, aff, "2\nhouse\nand\n", []string{"Dvořák", "Dvořáková", "šum"}, []string{"Łódź"})
+		for _, w := range []string{"Dvořák.", "Dvořák-house", "Łódź"} {
+			if d.Spell(w) {
+				t.Fatalf("%q: Dictionary.Spell(%q) = true", aff, w)
+			}
+		}
+		spellAll(t, c, map[string]bool{
+			// in front of dots and hyphens, and as parts
+			"Dvořák": true, "Dvořák.": true, "Dvořák...": true, "Dvořák-": true,
+			"Dvořák-house": true, "house-Dvořák": true, "house-Dvořák.": true, "Dvořák-Dvořák": true,
+			// the capitalized and upper case forms
+			"DVOŘÁK.": true, "DVOŘÁK-HOUSE": true, "Šum.": true, "ŠUM-house": true, "šum.": true, "dvořák.": false,
+			// the longest list word
+			"Dvořáková.": true, "Dvořáková-Dvořák": true,
+			// only as a whole part, and the dictionary decides the other parts
+			"xDvořák-house": false, "Dvořákx.": false, "Dvořákšum": false, "Dvořák-huose": false,
+			"Dvošák.": false, "Dvořák’s": false,
+			// forbidden words
+			"Łódź": false, "Łódź.": false, "house-Łódź": false, "Dvořák-Łódź": false,
+			// the other words are decided as before
+			"house.": true, "huose.": false,
+			// a stand-in is no word of a text
+			"\x1a": false, "\x1a-house": false, "\x1a-Dvořák": false, "Dvořák-\x1b": false,
+		})
+		text := "House Dvořák. And Dvořák-house, Łódź. Dvošák-house and house-DVOŘÁK."
+		if got, want := misspelled(c, text), []string{"Łódź.", "Dvošák-house"}; !reflect.DeepEqual(got, want) {
+			t.Errorf("%q: CheckText(%q) = %q, want %q", aff, text, got, want)
+		}
+	}
+}
+
+// The dictionary looks a word up after its input conversion (ICONV) and
+// without its IGNORE characters. The words of the lists are looked up in the
+// same form, so that a list word matches in every spelling the dictionary
+// takes for the same, in front of dots and between break points, too.
+func TestCheckerListWordsInDictionaryForm(t *testing.T) {
+	// a typographic apostrophe in the list, and a decomposed accent (a +
+	// U+0300), which the eye cannot tell from the composed one
+	aff := "SET UTF-8\nWORDCHARS .-’'\nICONV 2\nICONV ’ '\nICONV a\u0300 à\n"
+	d, c := checkerFor(t, aff, "3\nhouse\nand\ncan't\n", []string{"O’Reilly", "voila\u0300x"}, []string{"can’t"})
+	if !d.Spell("can’t") {
+		t.Fatal("Dictionary.Spell(can’t) = false")
+	}
+	spellAll(t, c, map[string]bool{
+		"O’Reilly": true, "O’Reilly.": true, "O’Reilly-house": true, "house-O’Reilly.": true,
+		"O'Reilly": true, "O'Reilly.": true, "O'Reilly-house": true, "O’REILLY.": true,
+		"voilàx": true, "voilàx.": true, "voila\u0300x.": true, "house-voilàx": true,
+		"O’Reily.": false, "voilax.": false,
+		// a forbidden word is forbidden in both spellings
+		"can’t": false, "can't": false, "can’t.": false, "can't.": false, "house-can't": false,
+	})
+	if got := misspelled(c, "House O’Reilly. And O'Reilly-house, can't. voilàx."); !reflect.DeepEqual(got, []string{"can't."}) {
+		t.Errorf("CheckText = %q", got)
+	}
+	// the list keeps the words as they were added
+	if got := c.Suggest("O’Reily"); !slices.Contains(got, "O’Reilly") {
+		t.Errorf("Suggest(O’Reily) = %q", got)
+	}
+
+	// IGNORE characters
+	_, c = checkerFor(t, "SET UTF-8\nWORDCHARS .-\nIGNORE x\n", "2\nhouse\nand\n", []string{"gox"}, []string{"trxee"})
+	spellAll(t, c, map[string]bool{
+		"gox": true, "gox.": true, "gox-house": true, "go": true, "go.": true, "gxox-house": true,
+		"trxee": false, "trxee.": false, "tree": false, "house-tree": false, "goo.": false,
+	})
+}
+
+// The checker follows the changes of its lists, and a list serves checkers
+// of different dictionaries.
+func TestCheckerListChangesAndSharedLists(t *testing.T) {
+	const dic = "2\nhouse\nand\n"
+	wl := &WordList{}
+	wl.Add("O’Reilly")
+	conv, err := OpenBytes([]byte("SET UTF-8\nWORDCHARS .-’'\nICONV 1\nICONV ’ '\n"), []byte(dic))
+	if err != nil {
+		t.Fatal(err)
+	}
+	plain, err := OpenBytes([]byte("SET UTF-8\nWORDCHARS .-’'\n"), []byte(dic))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c1, c2 := NewChecker(conv, wl), NewChecker(plain, wl)
+	// only the dictionary with the input conversion takes the apostrophes
+	// for the same
+	spellAll(t, c1, map[string]bool{"O’Reilly.": true, "O'Reilly.": true})
+	spellAll(t, c2, map[string]bool{"O’Reilly.": true, "O'Reilly.": false})
+
+	// changes after the first check
+	wl.Add("gopher’s")
+	spellAll(t, c1, map[string]bool{"gopher's.": true, "gopher’s-house": true})
+	wl.Forbid("O’Reilly")
+	spellAll(t, c1, map[string]bool{"O’Reilly.": false, "O'Reilly.": false, "gopher's.": true})
+	spellAll(t, c2, map[string]bool{"O’Reilly.": false})
+	wl.Add("O’Reilly")
+	spellAll(t, c1, map[string]bool{"O’Reilly.": true, "O'Reilly.": true})
+
+	// lists added and removed
+	doc := &WordList{}
+	doc.Add("Kubernetes")
+	c1.AddWordList(doc)
+	spellAll(t, c1, map[string]bool{"Kubernetes.": true, "O'Reilly.": true})
+	c1.RemoveWordList(doc)
+	spellAll(t, c1, map[string]bool{"Kubernetes.": false, "O'Reilly.": true})
+	c1.RemoveWordList(wl)
+	spellAll(t, c1, map[string]bool{"O'Reilly.": false, "house.": true})
+	doc.Add("gopher")
+	c1.AddWordList(doc)
+	spellAll(t, c1, map[string]bool{"Kubernetes.": true, "gopher-house": true})
+}
+
+// Checks of a checker, checks of its dictionary and changes of the lists run
+// at the same time: the dictionary never sees the word lists, and the checker
+// sees each change. Run with -race.
+func TestCheckerConcurrentUse(t *testing.T) {
+	d, err := OpenBytes([]byte("SET UTF-8\nWORDCHARS .-’'\nICONV 1\nICONV ’ '\n"), []byte("2\nhouse\nand\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wl := &WordList{}
+	wl.Add("Kubernetes")
+	wl.Add("O’Reilly")
+	c := NewChecker(d, wl)
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 300; j++ {
+				switch i % 4 {
+				case 0:
+					if !c.Spell("Kubernetes-house.") || !c.Spell("O'Reilly.") {
+						t.Error("Checker.Spell = false")
+						return
+					}
+				case 1:
+					if d.Spell("Kubernetes.") || !d.Spell("house.") {
+						t.Error("the dictionary sees the word lists")
+						return
+					}
+				case 2:
+					if got := misspelled(c, "house Kubernetes. and O’Reilly-house"); got != nil {
+						t.Errorf("CheckText = %q", got)
+						return
+					}
+				case 3:
+					word := fmt.Sprint("word", i, "x", j)
+					wl.Add(word)
+					if !c.Spell(word + ".") {
+						t.Errorf("Checker.Spell(%q) = false", word+".")
+						return
+					}
+					doc := &WordList{}
+					c.AddWordList(doc)
+					c.Spell("house")
+					c.RemoveWordList(doc)
+				}
+			}
+		}()
+	}
+	wg.Wait()
 }

@@ -188,19 +188,19 @@ c.CheckText(document)
 c.RemoveWordList(doc)    // reset for the next document
 ```
 
-A word list decides a word like the dictionary does. Where the dictionary
-lists the dot and the hyphen as word characters (`WORDCHARS`), the words of a
-text keep them: `gohunspell.` at the end of a sentence is looked up without
-its trailing dots and hyphens, unless the list holds the word with them
-(`etc.`). A word with break points (`BREAK`, by default the hyphen) is also
-decided by its parts: `gohunspell-based` is correct if the list allows
-`gohunspell` and the dictionary knows `based`, and it is wrong if the list
-forbids one of the parts.
+Word lists are not part of Hunspell. The dictionary looks their words up
+like its own entries, so the same rules apply to them: `gohunspell.` at the
+end of a sentence is correct, a list may hold a word with its dot (`etc.`),
+and a word with break points (`BREAK`, by default the hyphen) is decided by
+its parts. `gohunspell-based` is correct if the list allows `gohunspell` and
+the dictionary knows `based`, and it is wrong if the list forbids one of the
+parts. A forbidden word is also wrong in its capitalized and upper case
+forms, like a word forbidden in a personal dictionary.
 
-Word lists are not part of Hunspell. Their words follow the rules of its
-personal dictionary, with one exception: a trailing hyphen is always set
-aside for the lookup in a word list, while the dictionary accepts `word-`
-only where a break pattern allows it.
+Two rules are their own: a word written in a list exactly like in the text
+is decided by the list alone, and a trailing hyphen is set aside for the
+lookup (`gohunspell-` in `gohunspell- and Go-based`), while the dictionary
+accepts `word-` only by an affix rule or a break pattern.
 
 ### Caching loaded dictionaries
 

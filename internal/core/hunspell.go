@@ -36,7 +36,14 @@ type Hunspell struct {
 	spellStack      []string // the candidate stack of Spell, reused
 	warns           []string
 	rwords          [100]*hentry // buffer for COMPOUND pattern checking
+	overlay         func(word string) (allowed, forbidden bool)
 }
+
+// SetOverlay sets a lookup which Spell consults in front of the entries of
+// the dictionary, for every form of a word it looks up: an allowed word is
+// correct like an entry without flags, a forbidden one like an entry with
+// the FORBIDDENWORD flag. This is not part of Hunspell. nil removes it.
+func (h *Hunspell) SetOverlay(f func(word string) (allowed, forbidden bool)) { h.overlay = f }
 
 // New loads a dictionary. Problems with the files do not stop the loading;
 // they are reported by Errors, the way Hunspell prints them on stderr.
@@ -673,6 +680,21 @@ func (h *Hunspell) checkword(w string, info *int, root *string, start time.Time)
 	if word == "" {
 		return nil
 	}
+	if h.overlay != nil {
+		allowed, forbidden := h.overlay(word)
+		if forbidden {
+			if info != nil {
+				*info |= SpellForbidden
+			}
+			return nil
+		}
+		if allowed {
+			if root != nil {
+				*root = word
+			}
+			return &hentry{word: word}
+		}
+	}
 	// word reversing wrapper for complex prefixes
 	if h.complexprefixes {
 		if h.utf8 {
@@ -1262,10 +1284,6 @@ func (h *Hunspell) Encoding() string { return h.encoding }
 
 // WordChars returns the extra word characters of the dictionary.
 func (h *Hunspell) WordChars() string { return h.amgr.wordchars }
-
-// WordBreaks returns the break patterns of the dictionary: the BREAK option of
-// the affix file, or the default patterns for the hyphen.
-func (h *Hunspell) WordBreaks() []string { return h.wordbreak }
 
 // WordCharsUTF16 returns the extra word characters of an UTF-8 dictionary.
 func (h *Hunspell) WordCharsUTF16() []uint16 { return h.amgr.wordcharsUTF16 }

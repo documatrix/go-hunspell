@@ -87,16 +87,6 @@ func (d *Dictionary) wordcharsUTF16() []uint16 {
 	return w
 }
 
-// breaks returns the break patterns of the dictionary in UTF-8.
-func (d *Dictionary) breaks() []string {
-	patterns := d.h.WordBreaks()
-	res := make([]string, len(patterns))
-	for i, pattern := range patterns {
-		res[i] = d.out(pattern)
-	}
-	return res
-}
-
 func (d *Dictionary) parser(o textOptions) parsers.Parser {
 	wc := d.wordcharsUTF16()
 	var p parsers.Parser

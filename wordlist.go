@@ -259,26 +259,9 @@ func (c *Checker) snapshot() []*WordList {
 	return append([]*WordList(nil), c.lists...)
 }
 
-// listVerdict reports whether a word list decides the word: forbidden words
-// lose, then allowed words win. The capitalized and upper case forms of an
-// allowed lower case word are allowed, too.
-//
-// The word is looked up as it is and without its trailing dots and hyphens:
-// the tokenizer keeps them when the dictionary lists them as word characters
-// ("word." at the end of a sentence, "word-" in "word- and letterwise"), and
-// the dictionary looks such a word up without them as well. The word as it
-// is decides first, so that a list may hold an abbreviation like "etc.".
-func listVerdict(lists []*WordList, word string) (correct, decided bool) {
-	if correct, decided = formVerdict(lists, word); decided {
-		return correct, true
-	}
-	if bare := bareWord(word); bare != word {
-		return formVerdict(lists, bare)
-	}
-	return false, false
-}
-
-// formVerdict is the verdict of the word lists on one form of a word.
+// formVerdict is the verdict of the word lists on a word as it is written:
+// forbidden words lose, then allowed words win. The capitalized and upper
+// case forms of an allowed lower case word are allowed, too.
 func formVerdict(lists []*WordList, word string) (correct, decided bool) {
 	if forbidden(lists, word) {
 		return false, true
@@ -293,193 +276,58 @@ func formVerdict(lists []*WordList, word string) (correct, decided bool) {
 	return false, false
 }
 
-// bareWord returns the word without its trailing dots and hyphens, or the
-// word itself if nothing else is left of it.
-func bareWord(word string) string {
-	if bare := strings.TrimRight(word, ".-"); bare != "" {
-		return bare
-	}
-	return word
-}
-
-// maxBreakDepth limits the break points of a word, like the dictionary does.
-const maxBreakDepth = 10
-
-// tokenCheck decides the words of a text or a single word with the word
-// lists and the dictionary.
-type tokenCheck struct {
-	c      *Checker
-	lists  []*WordList
-	breaks []string
-	// dict is the decision of the dictionary on a word. Everything the
-	// checker asks the dictionary about a word comes from this one lookup,
-	// so that a word of a text is taken the same way each time (see
-	// Dictionary.checkToken).
-	dict func(word string) Result
-	// parts holds the verdicts on the parts of the word being checked
-	parts map[string]verdict
-}
-
-// verdict is the decision on a word: whether it is correct, and whether a
-// word list took part in the decision.
-type verdict struct {
-	correct bool
-	byList  bool
-}
-
-func (c *Checker) tokenCheck(lists []*WordList, dict func(word string) Result) *tokenCheck {
-	return &tokenCheck{c: c, lists: lists, breaks: c.dict.breaks(), dict: dict}
-}
-
-// correct reports whether a word is correct: the word lists decide first,
-// then the dictionary. The dictionary splits a word at its break patterns
-// (the BREAK option, by default the hyphen) and checks the parts on their
-// own, without the word lists. So the parts are looked up in the word lists
-// here: a word the dictionary accepts is wrong if a part of it is forbidden,
-// and a word it rejects is correct if the word lists and the dictionary
-// accept all of its parts and a word list allows one of them.
-func (t *tokenCheck) correct(word string, depth int) bool {
-	return t.verdict(word, depth).correct
-}
-
-// verdict decides a word, or at depth > 0 a part of the word being checked.
-func (t *tokenCheck) verdict(word string, depth int) verdict {
-	if correct, decided := formVerdict(t.lists, word); decided {
-		return verdict{correct: correct, byList: true}
-	}
-	if bare := bareWord(word); bare != word {
-		// a forbidden word does not forbid the dictionary entry with the dot ("etc.")
-		if correct, decided := formVerdict(t.lists, bare); decided && (correct || !t.c.dict.HasWord(word)) {
-			return verdict{correct: correct, byList: true}
-		}
-	}
-	if len(t.lists) == 0 {
-		return verdict{correct: t.dict(word).Correct}
-	}
-	if depth == 0 {
-		clear(t.parts)
-	} else if v, ok := t.parts[word]; ok {
-		return v
-	}
-	v := t.decide(word, depth)
-	if depth > 0 {
-		if t.parts == nil {
-			t.parts = map[string]verdict{}
-		}
-		t.parts[word] = v
-	}
-	return v
-}
-
-func (t *tokenCheck) decide(word string, depth int) verdict {
-	res := t.dict(word)
-	if res.Correct {
-		// an entry of the dictionary with a break point ("e-mail") has no parts
-		if res.Compound && t.forbiddenPart(word) {
-			return verdict{byList: true}
-		}
-		return verdict{correct: true}
-	}
-	// the dictionary rejects the word, only a word list overrules that, and
-	// not where the dictionary forbids the word
-	if !res.Forbidden && t.correctParts(word, depth) {
-		return verdict{correct: true, byList: true}
-	}
-	return verdict{}
-}
-
-// forbiddenPart reports whether a part of the word between its break points
-// is forbidden by a word list.
-func (t *tokenCheck) forbiddenPart(word string) bool {
-	whole := word
-	for _, pattern := range t.breaks {
-		if n := len(pattern); n > 1 && pattern[0] == '^' {
-			word = strings.TrimPrefix(word, pattern[1:])
-		} else if n > 1 && pattern[n-1] == '$' {
-			word = strings.TrimSuffix(word, pattern[:n-1])
-		}
-	}
-	parts := []string{word}
-	for _, pattern := range t.breaks {
-		if pattern == "" || pattern[0] == '^' || pattern[len(pattern)-1] == '$' || !strings.Contains(word, pattern) {
-			continue
-		}
-		var split []string
-		for _, part := range parts {
-			split = append(split, strings.Split(part, pattern)...)
-		}
-		parts = split
-	}
-	if len(parts) == 1 && parts[0] == whole {
-		return false
-	}
-	for _, part := range parts {
-		if part == "" {
-			continue
-		}
-		if correct, decided := listVerdict(t.lists, part); decided && !correct {
-			return true
-		}
-	}
-	return false
-}
-
-// correctParts reports whether the word can be split at a break pattern into
-// correct parts, the way the dictionary breaks a word: first at the patterns
-// for the begin (^) and the end ($) of the word, then within the word. A word
-// list has to take part in the decision on one of the parts: the dictionary
-// has broken the word itself, with rules of its own (it sets the trailing
-// dots of the word aside first, and it does not break an entry it is told to
-// reject), so its verdict stands where it decides all parts alone.
-func (t *tokenCheck) correctParts(word string, depth int) bool {
-	if depth >= maxBreakDepth {
-		return false
-	}
-	points := 0
-	for _, pattern := range t.breaks {
-		points += strings.Count(word, pattern)
-	}
-	if points == 0 || points >= maxBreakDepth {
-		return false
-	}
-	for _, pattern := range t.breaks {
-		n := len(pattern)
-		if n < 2 || n > len(word) {
-			continue
-		}
-		if pattern[0] == '^' && strings.HasPrefix(word, pattern[1:]) {
-			if v := t.verdict(word[n-1:], depth+1); v.correct && v.byList {
-				return true
+// overlay is the lookup of the word lists the dictionary consults in front
+// of its entries. A trailing hyphen is set aside: the dictionary accepts
+// "word-" only by an affix rule or a break pattern, and a list word has
+// neither.
+func (c *Checker) overlay(lists []*WordList) func(word string) (allowed, forbidden bool) {
+	return func(word string) (bool, bool) {
+		word = c.dict.out(word)
+		for {
+			if forbidden(lists, word) {
+				return false, true
 			}
-		}
-		if pattern[n-1] == '$' && strings.HasSuffix(word, pattern[:n-1]) {
-			if v := t.verdict(word[:len(word)-n+1], depth+1); v.correct && v.byList {
-				return true
+			for _, wl := range lists {
+				if wl.HasWord(word) {
+					return true, false
+				}
 			}
-		}
-	}
-	for _, pattern := range t.breaks {
-		n := len(pattern)
-		for from := 0; ; {
-			i := strings.Index(word[from:], pattern)
-			if i < 0 {
-				break
+			bare := strings.TrimRight(word, "-")
+			if bare == word || bare == "" {
+				return false, false
 			}
-			i += from
-			from = i + n
-			if i <= 0 || i >= len(word)-n {
-				continue
-			}
-			right := t.verdict(word[i+n:], depth+1)
-			if !right.correct {
-				continue
-			}
-			if left := t.verdict(word[:i], depth+1); left.correct && (left.byList || right.byList) {
-				return true
-			}
+			word = bare
 		}
 	}
-	return false
+}
+
+// check decides a word, or a word of a text, with the word lists and the
+// dictionary. The word as it is written decides first; then the dictionary
+// checks it with the word lists in front of its entries, so that it treats
+// their words like its own: before trailing dots, between break points
+// (BREAK) and after its input conversion (ICONV).
+func (c *Checker) check(lists []*WordList, word string, token bool) bool {
+	d := c.dict
+	if len(lists) == 0 {
+		if token {
+			d.mu.Lock()
+			defer d.mu.Unlock()
+			return d.tokenResult(word).Correct
+		}
+		return d.Spell(word)
+	}
+	if correct, decided := formVerdict(lists, word); decided {
+		return correct
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.h.SetOverlay(c.overlay(lists))
+	defer d.h.SetOverlay(nil)
+	if token {
+		return d.tokenResult(word).Correct
+	}
+	w, ok := d.in(word)
+	return ok && d.check(w).Correct
 }
 
 // caseForms returns the word and the forms of it a word list entry may
@@ -505,11 +353,10 @@ func capitalize(s string) string {
 }
 
 // Spell reports whether a word is correct: forbidden by a word list, allowed
-// by a word list, or else as the dictionary decides. Trailing dots and
-// hyphens of the word and the parts between its break points are looked up
-// in the word lists like the dictionary looks them up.
+// by a word list, or else as the dictionary decides. The dictionary looks
+// the words of the lists up like its own entries.
 func (c *Checker) Spell(word string) bool {
-	return c.tokenCheck(c.snapshot(), c.dict.Check).correct(word, 0)
+	return c.check(c.snapshot(), word, false)
 }
 
 // Suggest returns the dictionary's suggestions without the forbidden words,
@@ -519,7 +366,7 @@ func (c *Checker) Suggest(word string) []string {
 	var res []string
 	seen := map[string]bool{word: true}
 	for _, s := range c.dict.Suggest(word) {
-		if forbidden(lists, s) || seen[s] {
+		if forbidden(lists, s) || seen[s] || (c.dict.Spell(s) && !c.check(lists, s, false)) {
 			continue
 		}
 		seen[s] = true
@@ -609,14 +456,10 @@ func (c *Checker) CheckText(text string, opts ...TextOption) []Misspelling {
 		opt(&o)
 	}
 	d := c.dict
-	check := c.tokenCheck(c.snapshot(), func(word string) Result {
-		d.mu.Lock()
-		defer d.mu.Unlock()
-		return d.tokenResult(word)
-	})
+	lists := c.snapshot()
 	var res []Misspelling
 	d.tokenize(text, o, func(t Token) {
-		if check.correct(t.Word, 0) {
+		if c.check(lists, t.Word, true) {
 			return
 		}
 		m := Misspelling{Token: t}

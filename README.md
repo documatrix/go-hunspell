@@ -394,6 +394,28 @@ Run them with `go test -bench . .` (go-hunspell) and
 | `internal/charset` | the 8-bit encodings |
 | `benchmarks/cpp` | the C++ benchmark program |
 
+## Releases
+
+Releases are cut by [release-please](https://github.com/googleapis/release-please).
+It reads the commits on `main`, so they have to follow
+[Conventional Commits](https://www.conventionalcommits.org/):
+
+| Commit | Effect on the version |
+|---|---|
+| `fix: ...` | patch release |
+| `feat: ...` | minor release |
+| `feat!: ...` or a `BREAKING CHANGE:` footer | minor release before 1.0, major release after |
+| `docs:`, `test:`, `ci:`, `chore:`, `refactor:`, `perf:`, `build:` | no release on their own |
+
+A scope names the part that changed, for example `fix(checker): ...` or
+`feat(cache): ...`. When a pull request is squashed, its title becomes the
+commit message and has to follow the same form.
+
+On every push to `main` release-please opens or updates a release pull
+request with the next version and the `CHANGELOG.md` entries. Merging that
+pull request creates the `vX.Y.Z` tag and the GitHub release; the Go module
+proxy serves the tag from then on. Tags are not pushed by hand.
+
 ## License
 
 go-hunspell is a derivative of Hunspell and is available, like Hunspell,

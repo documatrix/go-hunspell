@@ -197,6 +197,11 @@ decided by its parts: `gohunspell-based` is correct if the list allows
 `gohunspell` and the dictionary knows `based`, and it is wrong if the list
 forbids one of the parts.
 
+Word lists are not part of Hunspell. Their words follow the rules of its
+personal dictionary, with one exception: a trailing hyphen is always set
+aside for the lookup in a word list, while the dictionary accepts `word-`
+only where a break pattern allows it.
+
 ### Caching loaded dictionaries
 
 A server which checks texts for many users keeps its dictionaries loaded in

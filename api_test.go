@@ -983,3 +983,124 @@ func TestCheckerSuggestAndText(t *testing.T) {
 		t.Error("RemoveWordList of an unknown list")
 	}
 }
+
+// misspelled returns the words CheckText reports.
+func misspelled(c *Checker, text string) []string {
+	var res []string
+	for _, m := range c.CheckText(text) {
+		res = append(res, m.Word)
+	}
+	return res
+}
+
+// The tokenizer keeps the dots and hyphens of a word if the dictionary lists
+// them as word characters. The word lists decide such a word like the
+// dictionary does: without its trailing dots and hyphens, and by its parts
+// at the break points.
+func TestCheckerDotsAndBreaks(t *testing.T) {
+	const dic = "4\nhouse\ntree\nand\netc.\n"
+	list := func() *WordList {
+		wl := &WordList{}
+		wl.Add("Kubernetes")
+		wl.Add("gopher")
+		wl.Forbid("tree")
+		return wl
+	}
+	tests := []struct {
+		name string
+		aff  string
+		text map[string][]string
+	}{
+		{
+			name: "default breaks",
+			aff:  "SET UTF-8\nWORDCHARS .-\n",
+			text: map[string][]string{
+				// allowed words in front of dots and hyphens
+				"house Kubernetes house":            nil,
+				"house Kubernetes. House":           nil,
+				"house (Kubernetes.) house":         nil,
+				"house Kubernetes... house":         nil,
+				"house Gopher. GOPHER.":             nil,
+				"Kubernetes- and house":             nil,
+				"house -Kubernetes house":           nil,
+				"Kubernetes-house house-Kubernetes": nil,
+				"house-Kubernetes-gopher. and":      nil,
+				// the dictionary still decides the other words
+				"house. etc. and house-and": nil,
+				"huose. Kubernets. and":     {"huose.", "Kubernets."},
+				"Kubernetes-huose and":      {"Kubernetes-huose"},
+				// forbidden words in front of dots and hyphens, and as parts
+				"house tree house":      {"tree"},
+				"house tree. House":     {"tree."},
+				"house (tree.) house":   {"tree."},
+				"house tree... house":   {"tree..."},
+				"tree- and house":       {"tree-"},
+				"tree-house house-tree": {"tree-house", "house-tree"},
+				"Kubernetes-tree and":   {"Kubernetes-tree"},
+			},
+		},
+		{
+			// the patterns of the German dictionaries: no patterns for the
+			// begin and the end of a word, and the dot as break point
+			name: "breaks of the affix file",
+			aff:  "SET UTF-8\nWORDCHARS .-\nBREAK 2\nBREAK -\nBREAK .\n",
+			text: map[string][]string{
+				"house Kubernetes. House":     nil,
+				"Kubernetes- and house":       nil,
+				"Kubernetes-house and":        nil,
+				"house.Kubernetes and":        nil,
+				"house tree. House":           {"tree."},
+				"tree- and house":             {"tree-"},
+				"house.tree and":              {"house.tree"},
+				"house-tree. and":             {"house-tree."},
+				"huose. and Kubernetes.huose": {"huose.", "Kubernetes.huose"},
+			},
+		},
+	}
+	for _, tt := range tests {
+		d, err := OpenBytes([]byte(tt.aff), []byte(dic))
+		if err != nil {
+			t.Fatal(err)
+		}
+		c := NewChecker(d, list())
+		for text, want := range tt.text {
+			if got := misspelled(c, text); !reflect.DeepEqual(got, want) {
+				t.Errorf("%s: CheckText(%q) = %q, want %q", tt.name, text, got, want)
+			}
+		}
+		for word, want := range map[string]bool{
+			"Kubernetes.": true, "Kubernetes-": true, "Kubernetes-house": true, "Kubernets.": false,
+			"tree.": false, "tree-": false, "house-tree": false, "house.": true,
+		} {
+			if got := c.Spell(word); got != want {
+				t.Errorf("%s: Checker.Spell(%q) = %v", tt.name, word, got)
+			}
+		}
+		// without word lists the dictionary decides alone
+		plain := NewChecker(d)
+		for text := range tt.text {
+			var want []string
+			for _, m := range d.CheckText(text) {
+				want = append(want, m.Word)
+			}
+			if got := misspelled(plain, text); !reflect.DeepEqual(got, want) {
+				t.Errorf("%s: CheckText(%q) without word lists = %q, want %q", tt.name, text, got, want)
+			}
+		}
+	}
+
+	// the word as it is decides before the word without its dots
+	d, err := OpenBytes([]byte("SET UTF-8\nWORDCHARS .-\n"), []byte(dic))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wl := &WordList{}
+	wl.Add("abbr.")
+	wl.Forbid("abbr")
+	wl.Forbid("and.")
+	wl.Add("...")
+	c := NewChecker(d, wl)
+	if got, want := misspelled(c, "abbr. house abbr and. and ... house"), []string{"abbr", "and."}; !reflect.DeepEqual(got, want) {
+		t.Errorf("CheckText with exact entries = %q, want %q", got, want)
+	}
+}

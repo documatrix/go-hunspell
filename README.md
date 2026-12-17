@@ -188,6 +188,15 @@ c.CheckText(document)
 c.RemoveWordList(doc)    // reset for the next document
 ```
 
+A word list decides a word like the dictionary does. Where the dictionary
+lists the dot and the hyphen as word characters (`WORDCHARS`), the words of a
+text keep them: `gohunspell.` at the end of a sentence is looked up without
+its trailing dots and hyphens, unless the list holds the word with them
+(`etc.`). A word with break points (`BREAK`, by default the hyphen) is also
+decided by its parts: `gohunspell-based` is correct if the list allows
+`gohunspell` and the dictionary knows `based`, and it is wrong if the list
+forbids one of the parts.
+
 ### Caching loaded dictionaries
 
 A server which checks texts for many users keeps its dictionaries loaded in

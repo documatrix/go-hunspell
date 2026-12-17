@@ -1263,6 +1263,10 @@ func (h *Hunspell) Encoding() string { return h.encoding }
 // WordChars returns the extra word characters of the dictionary.
 func (h *Hunspell) WordChars() string { return h.amgr.wordchars }
 
+// WordBreaks returns the break patterns of the dictionary: the BREAK option of
+// the affix file, or the default patterns for the hyphen.
+func (h *Hunspell) WordBreaks() []string { return h.wordbreak }
+
 // WordCharsUTF16 returns the extra word characters of an UTF-8 dictionary.
 func (h *Hunspell) WordCharsUTF16() []uint16 { return h.amgr.wordcharsUTF16 }
 

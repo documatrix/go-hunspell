@@ -314,7 +314,14 @@ type tokenCheck struct {
 	// dict reports whether the dictionary accepts a word
 	dict func(word string) bool
 	// parts holds the verdicts on the parts of the word being checked
-	parts map[string]bool
+	parts map[string]verdict
+}
+
+// verdict is the decision on a word: whether it is correct, and whether a
+// word list took part in the decision.
+type verdict struct {
+	correct bool
+	byList  bool
 }
 
 func (c *Checker) tokenCheck(lists []*WordList, dict func(word string) bool) *tokenCheck {
@@ -327,41 +334,53 @@ func (c *Checker) tokenCheck(lists []*WordList, dict func(word string) bool) *to
 // own, without the word lists. So the parts are looked up in the word lists
 // here: a word the dictionary accepts is wrong if a part of it is forbidden,
 // and a word it rejects is correct if the word lists and the dictionary
-// accept all of its parts.
+// accept all of its parts and a word list allows one of them.
 func (t *tokenCheck) correct(word string, depth int) bool {
+	return t.verdict(word, depth).correct
+}
+
+// verdict decides a word, or at depth > 0 a part of the word being checked.
+func (t *tokenCheck) verdict(word string, depth int) verdict {
 	if correct, decided := formVerdict(t.lists, word); decided {
-		return correct
+		return verdict{correct: correct, byList: true}
 	}
 	if bare := bareWord(word); bare != word {
 		// a forbidden word does not forbid the dictionary entry with the dot ("etc.")
 		if correct, decided := formVerdict(t.lists, bare); decided && (correct || !t.c.dict.HasWord(word)) {
-			return correct
+			return verdict{correct: correct, byList: true}
 		}
 	}
 	if len(t.lists) == 0 {
-		return t.dict(word)
+		return verdict{correct: t.dict(word)}
 	}
 	if depth == 0 {
 		clear(t.parts)
-	} else if correct, ok := t.parts[word]; ok {
-		return correct
+	} else if v, ok := t.parts[word]; ok {
+		return v
 	}
-	correct := t.decide(word, depth)
+	v := t.decide(word, depth)
 	if depth > 0 {
 		if t.parts == nil {
-			t.parts = map[string]bool{}
+			t.parts = map[string]verdict{}
 		}
-		t.parts[word] = correct
+		t.parts[word] = v
 	}
-	return correct
+	return v
 }
 
-func (t *tokenCheck) decide(word string, depth int) bool {
+func (t *tokenCheck) decide(word string, depth int) verdict {
 	if t.dict(word) {
 		// an entry of the dictionary with a break point ("e-mail") has no parts
-		return !t.forbiddenPart(word) || !t.c.dict.Check(word).Compound
+		if t.forbiddenPart(word) && t.c.dict.Check(word).Compound {
+			return verdict{byList: true}
+		}
+		return verdict{correct: true}
 	}
-	return t.correctParts(word, depth) && !t.c.dict.Check(word).Forbidden
+	// the dictionary rejects the word, only a word list overrules that
+	if t.correctParts(word, depth) && !t.c.dict.Check(word).Forbidden {
+		return verdict{correct: true, byList: true}
+	}
+	return verdict{}
 }
 
 // forbiddenPart reports whether a part of the word between its break points
@@ -402,7 +421,11 @@ func (t *tokenCheck) forbiddenPart(word string) bool {
 
 // correctParts reports whether the word can be split at a break pattern into
 // correct parts, the way the dictionary breaks a word: first at the patterns
-// for the begin (^) and the end ($) of the word, then within the word.
+// for the begin (^) and the end ($) of the word, then within the word. A word
+// list has to take part in the decision on one of the parts: the dictionary
+// has broken the word itself, with rules of its own (it sets the trailing
+// dots of the word aside first, and it does not break an entry it is told to
+// reject), so its verdict stands where it decides all parts alone.
 func (t *tokenCheck) correctParts(word string, depth int) bool {
 	if depth >= maxBreakDepth {
 		return false
@@ -419,13 +442,15 @@ func (t *tokenCheck) correctParts(word string, depth int) bool {
 		if n < 2 || n > len(word) {
 			continue
 		}
-		if pattern[0] == '^' && strings.HasPrefix(word, pattern[1:]) &&
-			t.correct(word[n-1:], depth+1) {
-			return true
+		if pattern[0] == '^' && strings.HasPrefix(word, pattern[1:]) {
+			if v := t.verdict(word[n-1:], depth+1); v.correct && v.byList {
+				return true
+			}
 		}
-		if pattern[n-1] == '$' && strings.HasSuffix(word, pattern[:n-1]) &&
-			t.correct(word[:len(word)-n+1], depth+1) {
-			return true
+		if pattern[n-1] == '$' && strings.HasSuffix(word, pattern[:n-1]) {
+			if v := t.verdict(word[:len(word)-n+1], depth+1); v.correct && v.byList {
+				return true
+			}
 		}
 	}
 	for _, pattern := range t.breaks {
@@ -437,8 +462,14 @@ func (t *tokenCheck) correctParts(word string, depth int) bool {
 			}
 			i += from
 			from = i + n
-			if i > 0 && i < len(word)-n &&
-				t.correct(word[i+n:], depth+1) && t.correct(word[:i], depth+1) {
+			if i <= 0 || i >= len(word)-n {
+				continue
+			}
+			right := t.verdict(word[i+n:], depth+1)
+			if !right.correct {
+				continue
+			}
+			if left := t.verdict(word[:i], depth+1); left.correct && (left.byList || right.byList) {
 				return true
 			}
 		}

@@ -1209,3 +1209,62 @@ func TestCheckerManyBreakPoints(t *testing.T) {
 		t.Error("word of correct parts is wrong")
 	}
 }
+
+// A word the dictionary rejects is only correct by its parts if a word list
+// takes part in the decision: where the dictionary alone decides all parts,
+// it has decided the word as well.
+func TestCheckerKeepsVerdictOfDictionaryOnParts(t *testing.T) {
+	list := func() *WordList {
+		wl := &WordList{}
+		wl.Add("Kubernetes")
+		return wl
+	}
+	tests := []struct {
+		name    string
+		aff     string
+		dic     string
+		wrong   []string
+		correct []string
+	}{
+		{
+			// the entry is flagged to be reported, its parts are words
+			name:    "word the dictionary warns about",
+			aff:     "SET UTF-8\nWORDCHARS .-\nWARN W\nFORBIDWARN\n",
+			dic:     "3\nfoo-bar/W\nfoo\nbar\n",
+			wrong:   []string{"foo-bar"},
+			correct: []string{"foo", "bar", "foo-Kubernetes", "Kubernetes-bar", "foo-Kubernetes-bar"},
+		},
+		{
+			// the dictionary breaks the word without its trailing dot, and
+			// "etc" is no word without it
+			name:    "abbreviation behind a break point",
+			aff:     "SET UTF-8\nWORDCHARS .-\n",
+			dic:     "2\netc.\nhouse\n",
+			wrong:   []string{"house-etc.", "house-huose", "huose-Kubernetes"},
+			correct: []string{"etc.", "house-house", "house-Kubernetes.", "Kubernetes-house-house"},
+		},
+	}
+	for _, tt := range tests {
+		d, err := OpenBytes([]byte(tt.aff), []byte(tt.dic))
+		if err != nil {
+			t.Fatal(err)
+		}
+		c := NewChecker(d, list())
+		for _, word := range tt.wrong {
+			if c.Spell(word) {
+				t.Errorf("%s: Checker.Spell(%q) = true", tt.name, word)
+			}
+			if got := misspelled(c, "Kubernetes "+word+" Kubernetes"); !reflect.DeepEqual(got, []string{word}) {
+				t.Errorf("%s: CheckText with %q = %q", tt.name, word, got)
+			}
+		}
+		for _, word := range tt.correct {
+			if !c.Spell(word) {
+				t.Errorf("%s: Checker.Spell(%q) = false", tt.name, word)
+			}
+			if got := misspelled(c, "Kubernetes "+word+" Kubernetes"); got != nil {
+				t.Errorf("%s: CheckText with %q = %q", tt.name, word, got)
+			}
+		}
+	}
+}

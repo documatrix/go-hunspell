@@ -305,7 +305,9 @@ func (c *Checker) overlay(lists []*WordList) func(word string) (allowed, forbidd
 // dictionary. The word as it is written decides first; then the dictionary
 // checks it with the word lists in front of its entries, so that it treats
 // their words like its own: before trailing dots, between break points
-// (BREAK) and after its input conversion (ICONV).
+// (BREAK) and after its input conversion (ICONV). The dictionary cannot
+// take a word its encoding lacks a character of, so the list words of that
+// kind go to it as stand-ins (see standIns).
 func (c *Checker) check(lists []*WordList, word string, token bool) bool {
 	d := c.dict
 	if len(lists) == 0 {
@@ -319,15 +321,81 @@ func (c *Checker) check(lists []*WordList, word string, token bool) bool {
 	if correct, decided := formVerdict(lists, word); decided {
 		return correct
 	}
+	overlay := c.overlay(lists)
+	if _, ok := d.in(word); !ok {
+		// the dictionary cannot hold the word: put stand-ins in the place
+		// of the list words which its encoding lacks, so that it decides
+		// the rest of the word (dots, break points) as usual
+		if w, changed := standIns(d, lists, word); changed {
+			word = w
+			lookup := overlay
+			overlay = func(w string) (bool, bool) {
+				switch strings.TrimRight(w, "-") {
+				case allowedStandIn:
+					return true, false
+				case forbiddenStandIn:
+					return false, true
+				}
+				return lookup(w)
+			}
+		}
+	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	d.h.SetOverlay(c.overlay(lists))
+	d.h.SetOverlay(overlay)
 	defer d.h.SetOverlay(nil)
 	if token {
 		return d.tokenResult(word).Correct
 	}
 	w, ok := d.in(word)
 	return ok && d.check(w).Correct
+}
+
+// The stand-ins are control characters: every encoding has them, no word
+// has them, and they have no case.
+const (
+	allowedStandIn   = "\x1a"
+	forbiddenStandIn = "\x1b"
+)
+
+// standIns replaces the list words in word which the dictionary encoding
+// cannot hold, in the forms a text may have them (as written, capitalized,
+// upper case), the longest first.
+func standIns(d *Dictionary, lists []*WordList, word string) (string, bool) {
+	type found struct{ form, standIn string }
+	var all []found
+	if strings.ContainsAny(word, allowedStandIn+forbiddenStandIn) {
+		return word, false
+	}
+	add := func(w, standIn string) {
+		for _, form := range []string{w, capitalize(w), strings.ToUpper(w)} {
+			if !strings.Contains(word, form) {
+				continue
+			}
+			if _, ok := d.in(w); ok {
+				return
+			}
+			all = append(all, found{form, standIn})
+		}
+	}
+	for _, wl := range lists {
+		wl.mu.RLock()
+		for w := range wl.forbidden {
+			add(w, forbiddenStandIn)
+		}
+		for w := range wl.allowed {
+			add(w, allowedStandIn)
+		}
+		wl.mu.RUnlock()
+	}
+	sortStable(all, func(a, b found) bool {
+		return len(a.form) > len(b.form) || (len(a.form) == len(b.form) && a.standIn > b.standIn)
+	})
+	res := word
+	for _, f := range all {
+		res = strings.ReplaceAll(res, f.form, f.standIn)
+	}
+	return res, res != word
 }
 
 // caseForms returns the word and the forms of it a word list entry may

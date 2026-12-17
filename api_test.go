@@ -1381,3 +1381,43 @@ func TestCheckerInputConversionBreakPoint(t *testing.T) {
 	_, c := checkerFor(t, "SET UTF-8\nWORDCHARS ’'\nICONV 1\nICONV ’ '\nBREAK 2\nBREAK ^'\nBREAK '$\n", "2\ntree\nhouse\n", nil, []string{"tree"})
 	spellAll(t, c, map[string]bool{"tree'": false, "tree’": false, "house’": true})
 }
+
+// An 8-bit dictionary cannot take a word its encoding lacks a character of.
+// The list words of that kind still get their dots, hyphens and break points
+// decided by the dictionary, like the list words it can take.
+func TestCheckerListWordOutsideEncoding(t *testing.T) {
+	for _, aff := range []string{
+		"SET ISO8859-1\nWORDCHARS .-’'\n",
+		"SET ISO8859-1\nWORDCHARS .-’'\nBREAK 2\nBREAK -\nBREAK .\n",
+		"SET UTF-8\nWORDCHARS .-’'\n",
+	} {
+		d, c := checkerFor(t, aff, "2\nhouse\nand\n", []string{"Dvořák", "Dvořáková", "šum"}, []string{"Łódź"})
+		for _, w := range []string{"Dvořák.", "Dvořák-house", "Łódź"} {
+			if d.Spell(w) {
+				t.Fatalf("%q: Dictionary.Spell(%q) = true", aff, w)
+			}
+		}
+		spellAll(t, c, map[string]bool{
+			// in front of dots and hyphens, and as parts
+			"Dvořák": true, "Dvořák.": true, "Dvořák...": true, "Dvořák-": true,
+			"Dvořák-house": true, "house-Dvořák": true, "house-Dvořák.": true, "Dvořák-Dvořák": true,
+			// the capitalized and upper case forms
+			"DVOŘÁK.": true, "DVOŘÁK-HOUSE": true, "Šum.": true, "ŠUM-house": true, "šum.": true, "dvořák.": false,
+			// the longest list word
+			"Dvořáková.": true, "Dvořáková-Dvořák": true,
+			// only as a whole part, and the dictionary decides the other parts
+			"xDvořák-house": false, "Dvořákx.": false, "Dvořákšum": false, "Dvořák-huose": false,
+			"Dvošák.": false, "Dvořák’s": false,
+			// forbidden words
+			"Łódź": false, "Łódź.": false, "house-Łódź": false, "Dvořák-Łódź": false,
+			// the other words are decided as before
+			"house.": true, "huose.": false,
+			// a stand-in is no word of a text
+			"\x1a": false, "\x1a-house": false, "\x1a-Dvořák": false, "Dvořák-\x1b": false,
+		})
+		text := "House Dvořák. And Dvořák-house, Łódź. Dvošák-house and house-DVOŘÁK."
+		if got, want := misspelled(c, text), []string{"Łódź.", "Dvošák-house"}; !reflect.DeepEqual(got, want) {
+			t.Errorf("%q: CheckText(%q) = %q, want %q", aff, text, got, want)
+		}
+	}
+}

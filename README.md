@@ -202,6 +202,12 @@ is decided by the list alone, and a trailing hyphen is set aside for the
 lookup (`gohunspell-` in `gohunspell- and Go-based`), while the dictionary
 accepts `word-` only by an affix rule or a break pattern.
 
+A list may hold words the encoding of the dictionary has no characters for,
+such as `Dvořák` with an ISO8859-1 dictionary. The dictionary itself rejects
+every word of that kind, but it decides the rest of a word around a list
+word as usual: `Dvořák.` and `Dvořák-based` are correct, `Dvořák-basde` is
+wrong.
+
 ### Caching loaded dictionaries
 
 A server which checks texts for many users keeps its dictionaries loaded in

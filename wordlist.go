@@ -311,8 +311,11 @@ type tokenCheck struct {
 	c      *Checker
 	lists  []*WordList
 	breaks []string
-	// dict reports whether the dictionary accepts a word
-	dict func(word string) bool
+	// dict is the decision of the dictionary on a word. Everything the
+	// checker asks the dictionary about a word comes from this one lookup,
+	// so that a word of a text is taken the same way each time (see
+	// Dictionary.checkToken).
+	dict func(word string) Result
 	// parts holds the verdicts on the parts of the word being checked
 	parts map[string]verdict
 }
@@ -324,7 +327,7 @@ type verdict struct {
 	byList  bool
 }
 
-func (c *Checker) tokenCheck(lists []*WordList, dict func(word string) bool) *tokenCheck {
+func (c *Checker) tokenCheck(lists []*WordList, dict func(word string) Result) *tokenCheck {
 	return &tokenCheck{c: c, lists: lists, breaks: c.dict.breaks(), dict: dict}
 }
 
@@ -351,7 +354,7 @@ func (t *tokenCheck) verdict(word string, depth int) verdict {
 		}
 	}
 	if len(t.lists) == 0 {
-		return verdict{correct: t.dict(word)}
+		return verdict{correct: t.dict(word).Correct}
 	}
 	if depth == 0 {
 		clear(t.parts)
@@ -369,15 +372,17 @@ func (t *tokenCheck) verdict(word string, depth int) verdict {
 }
 
 func (t *tokenCheck) decide(word string, depth int) verdict {
-	if t.dict(word) {
+	res := t.dict(word)
+	if res.Correct {
 		// an entry of the dictionary with a break point ("e-mail") has no parts
-		if t.forbiddenPart(word) && t.c.dict.Check(word).Compound {
+		if res.Compound && t.forbiddenPart(word) {
 			return verdict{byList: true}
 		}
 		return verdict{correct: true}
 	}
-	// the dictionary rejects the word, only a word list overrules that
-	if t.correctParts(word, depth) && !t.c.dict.Check(word).Forbidden {
+	// the dictionary rejects the word, only a word list overrules that, and
+	// not where the dictionary forbids the word
+	if !res.Forbidden && t.correctParts(word, depth) {
 		return verdict{correct: true, byList: true}
 	}
 	return verdict{}
@@ -504,7 +509,7 @@ func capitalize(s string) string {
 // hyphens of the word and the parts between its break points are looked up
 // in the word lists like the dictionary looks them up.
 func (c *Checker) Spell(word string) bool {
-	return c.tokenCheck(c.snapshot(), c.dict.Spell).correct(word, 0)
+	return c.tokenCheck(c.snapshot(), c.dict.Check).correct(word, 0)
 }
 
 // Suggest returns the dictionary's suggestions without the forbidden words,
@@ -604,10 +609,10 @@ func (c *Checker) CheckText(text string, opts ...TextOption) []Misspelling {
 		opt(&o)
 	}
 	d := c.dict
-	check := c.tokenCheck(c.snapshot(), func(word string) bool {
+	check := c.tokenCheck(c.snapshot(), func(word string) Result {
 		d.mu.Lock()
 		defer d.mu.Unlock()
-		return d.checkToken(word)
+		return d.tokenResult(word)
 	})
 	var res []Misspelling
 	d.tokenize(text, o, func(t Token) {

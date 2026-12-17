@@ -174,21 +174,24 @@ const (
 // entity is an apostrophe, and a typographic apostrophe is tried as an
 // ASCII one where the dictionary needs it.
 func (d *Dictionary) checkToken(word string) bool {
+	return d.tokenResult(word).Correct
+}
+
+// tokenResult is checkToken with the details of the decision.
+func (d *Dictionary) tokenResult(word string) Result {
 	word = strings.ReplaceAll(word, entityApos, "'")
 	if !d.utf8 {
 		word = strings.ReplaceAll(word, utf8Apos, "'")
 	}
 	w, ok := d.in(word)
 	if !ok {
-		return false
+		return Result{}
 	}
-	if d.check(w).Correct {
-		return true
+	res := d.check(w)
+	if !res.Correct && d.utf8 && strings.Contains(w, utf8Apos) {
+		return d.check(strings.ReplaceAll(w, utf8Apos, "'"))
 	}
-	if d.utf8 && strings.Contains(w, utf8Apos) {
-		return d.check(strings.ReplaceAll(w, utf8Apos, "'")).Correct
-	}
-	return false
+	return res
 }
 
 // CheckText spell checks a UTF-8 text and returns its misspelled words.

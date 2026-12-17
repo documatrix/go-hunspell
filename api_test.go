@@ -1195,9 +1195,9 @@ func TestCheckerForbiddenWordAndDictionaryAbbreviation(t *testing.T) {
 func TestCheckerManyBreakPoints(t *testing.T) {
 	d, c := checkerFor(t, "SET UTF-8\nWORDCHARS .-\n", "1\nhouse\n", []string{"Kubernetes"}, nil)
 	lookups := 0
-	check := c.tokenCheck(c.snapshot(), func(word string) bool {
+	check := c.tokenCheck(c.snapshot(), func(word string) Result {
 		lookups++
-		return d.Spell(word)
+		return d.Check(word)
 	})
 	if check.correct("house-house-house-house-xq-house-house-house-house-house", 0) {
 		t.Error("word with a misspelled part is correct")
@@ -1265,6 +1265,45 @@ func TestCheckerKeepsVerdictOfDictionaryOnParts(t *testing.T) {
 			if got := misspelled(c, "Kubernetes "+word+" Kubernetes"); got != nil {
 				t.Errorf("%s: CheckText with %q = %q", tt.name, word, got)
 			}
+		}
+	}
+}
+
+// The dictionary takes a typographic apostrophe and the &apos; entity of a
+// text for an ASCII apostrophe. What the checker asks the dictionary about
+// such a word (is it a compound, is it forbidden) has to take them the same
+// way.
+func TestCheckerApostrophesAndBreakPoints(t *testing.T) {
+	for _, set := range []string{"UTF-8", "ISO8859-1"} {
+		aff := "SET " + set + "\nWORDCHARS -'\nFORBIDDENWORD X\n"
+
+		// a part of the compound is forbidden by the word list
+		_, c := checkerFor(t, aff, "3\no'clock\nmail\nhouse\n", nil, []string{"mail"})
+		text := "house o'clock-mail o’clock-mail house-o’clock"
+		if got, want := misspelled(c, text), []string{"o'clock-mail", "o’clock-mail"}; !reflect.DeepEqual(got, want) {
+			t.Errorf("%s: CheckText(%q) = %q, want %q", set, text, got, want)
+		}
+		text = "<p>house o&apos;clock-mail house-o&apos;clock</p>"
+		var got []string
+		for _, m := range c.CheckText(text, WithFormat(XML)) {
+			got = append(got, m.Word)
+		}
+		if want := []string{"o&apos;clock-mail"}; !reflect.DeepEqual(got, want) {
+			t.Errorf("%s: CheckText(%q) = %q, want %q", set, text, got, want)
+		}
+
+		// the dictionary forbids the word, the word list allows a part of it
+		d, c := checkerFor(t, aff, "4\no'clock-mail/X\no'clock\nmail\nhouse\n", []string{"mail"}, nil)
+		text = "house o'clock-mail o’clock-mail mail-o’clock"
+		var want []string
+		for _, m := range d.CheckText(text) {
+			want = append(want, m.Word)
+		}
+		if len(want) != 2 {
+			t.Fatalf("%s: Dictionary.CheckText(%q) = %q", set, text, want)
+		}
+		if got := misspelled(c, text); !reflect.DeepEqual(got, want) {
+			t.Errorf("%s: CheckText(%q) = %q, want %q", set, text, got, want)
 		}
 	}
 }

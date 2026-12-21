@@ -5,7 +5,9 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -140,5 +142,89 @@ func BenchmarkCheckText(b *testing.B) {
 	b.ReportAllocs()
 	for b.Loop() {
 		d.CheckText(text)
+	}
+}
+
+func benchWordList(n int) *WordList {
+	wl := &WordList{}
+	for i := range n {
+		wl.Add("Product" + strconv.Itoa(i) + "name")
+	}
+	return wl
+}
+
+// A cache checks every text with a new Checker.
+func BenchmarkCacheCheckWordList(b *testing.B) {
+	base := benchBase()
+	load := func() (aff, dic []byte, err error) {
+		if aff, err = os.ReadFile(base + ".aff"); err != nil {
+			return nil, nil, err
+		}
+		dic, err = os.ReadFile(base + ".dic")
+		return aff, dic, err
+	}
+	cache := NewCache()
+	lists := []*WordList{benchWordList(10000)}
+	text := strings.Join(benchWords(b, "good")[:200], " ")
+	for b.Loop() {
+		if _, err := cache.Check("bench", "1", load, text, lists); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+// Words the encoding of the dictionary lacks a letter of, with a large list.
+func BenchmarkCheckerForeignWords(b *testing.B) {
+	d, err := OpenBytes([]byte("SET ISO8859-1\nWORDCHARS .-\n"), []byte("2\nhouse\nand\n"))
+	if err != nil {
+		b.Fatal(err)
+	}
+	wl := benchWordList(10000)
+	wl.Add("Dvořák")
+	c := NewChecker(d, wl)
+	text := strings.Repeat("house and house and ", 50) + "Jovanović, Yılmaz and Dvořák."
+	for b.Loop() {
+		c.CheckText(text)
+	}
+}
+
+// Checkers of several copies of one dictionary share a word list and check
+// in parallel, as the copies of a Cache do.
+func BenchmarkCheckersSharedList(b *testing.B) {
+	base := benchBase()
+	aff, err := os.ReadFile(base + ".aff")
+	if err != nil {
+		b.Fatal(err)
+	}
+	dic, err := os.ReadFile(base + ".dic")
+	if err != nil {
+		b.Fatal(err)
+	}
+	wl := benchWordList(10000)
+	text := strings.Join(benchWords(b, "good")[:200], " ")
+	for _, n := range []int{1, 4, 8} {
+		b.Run(strconv.Itoa(n), func(b *testing.B) {
+			checkers := make([]*Checker, n)
+			for i := range checkers {
+				d, err := OpenBytes(aff, dic)
+				if err != nil {
+					b.Fatal(err)
+				}
+				checkers[i] = NewChecker(d, wl)
+				checkers[i].CheckText(text)
+			}
+			b.ResetTimer()
+			var wg sync.WaitGroup
+			for _, c := range checkers {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					for range b.N {
+						c.CheckText(text)
+					}
+				}()
+			}
+			wg.Wait()
+		})
 	}
 }

@@ -36,6 +36,22 @@ type Hunspell struct {
 	spellStack      []string // the candidate stack of Spell, reused
 	warns           []string
 	rwords          [100]*hentry // buffer for COMPOUND pattern checking
+	overlay         func(word string) (allowed, forbidden bool)
+}
+
+// SetOverlay sets a lookup which Spell consults in front of the entries of
+// the dictionary, for every form of a word it looks up: an allowed word is
+// correct like an entry without flags, a forbidden one like an entry with
+// the FORBIDDENWORD flag. This is not part of Hunspell. nil removes it.
+func (h *Hunspell) SetOverlay(f func(word string) (allowed, forbidden bool)) { h.overlay = f }
+
+// OverlayForm returns the form in which Spell hands a word to the overlay:
+// after the input conversion (ICONV) and without the IGNORE characters.
+func (h *Hunspell) OverlayForm(word string) string {
+	if ws, ok := h.InputConv(word); ok {
+		word = ws
+	}
+	return h.cleanIgnore(word)
 }
 
 // New loads a dictionary. Problems with the files do not stop the loading;
@@ -672,6 +688,21 @@ func (h *Hunspell) checkword(w string, info *int, root *string, start time.Time)
 	word := h.cleanIgnore(w)
 	if word == "" {
 		return nil
+	}
+	if h.overlay != nil {
+		allowed, forbidden := h.overlay(word)
+		if forbidden {
+			if info != nil {
+				*info |= SpellForbidden
+			}
+			return nil
+		}
+		if allowed {
+			if root != nil {
+				*root = word
+			}
+			return &hentry{word: word}
+		}
 	}
 	// word reversing wrapper for complex prefixes
 	if h.complexprefixes {

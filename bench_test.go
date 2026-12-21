@@ -7,6 +7,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -184,5 +185,46 @@ func BenchmarkCheckerForeignWords(b *testing.B) {
 	text := strings.Repeat("house and house and ", 50) + "Jovanović, Yılmaz and Dvořák."
 	for b.Loop() {
 		c.CheckText(text)
+	}
+}
+
+// Checkers of several copies of one dictionary share a word list and check
+// in parallel, as the copies of a Cache do.
+func BenchmarkCheckersSharedList(b *testing.B) {
+	base := benchBase()
+	aff, err := os.ReadFile(base + ".aff")
+	if err != nil {
+		b.Fatal(err)
+	}
+	dic, err := os.ReadFile(base + ".dic")
+	if err != nil {
+		b.Fatal(err)
+	}
+	wl := benchWordList(10000)
+	text := strings.Join(benchWords(b, "good")[:200], " ")
+	for _, n := range []int{1, 4, 8} {
+		b.Run(strconv.Itoa(n), func(b *testing.B) {
+			checkers := make([]*Checker, n)
+			for i := range checkers {
+				d, err := OpenBytes(aff, dic)
+				if err != nil {
+					b.Fatal(err)
+				}
+				checkers[i] = NewChecker(d, wl)
+				checkers[i].CheckText(text)
+			}
+			b.ResetTimer()
+			var wg sync.WaitGroup
+			for _, c := range checkers {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					for range b.N {
+						c.CheckText(text)
+					}
+				}()
+			}
+			wg.Wait()
+		})
 	}
 }

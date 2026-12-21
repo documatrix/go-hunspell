@@ -66,7 +66,7 @@ type WordList struct {
 	allowed   map[string]struct{}
 	forbidden map[string]struct{}
 	gen       uint64 // counts the changes of the list
-	cmu       sync.Mutex
+	cmu       sync.RWMutex
 	// weak keys: a list does not keep a dropped dictionary loaded
 	copies map[weak.Pointer[Dictionary]]*sanitizedList // guarded by cmu
 }
@@ -278,10 +278,16 @@ func (c *Checker) sanitized(lists []*WordList) []*sanitizedList {
 }
 
 func (wl *WordList) sanitizedFor(c *Checker) *sanitizedList {
+	key := weak.Make(c.dict)
+	wl.cmu.RLock()
+	sl := wl.copies[key]
+	wl.cmu.RUnlock()
+	if sl != nil && sl.gen == wl.generation() {
+		return sl
+	}
 	wl.cmu.Lock()
 	defer wl.cmu.Unlock()
-	key := weak.Make(c.dict)
-	sl := wl.copies[key]
+	sl = wl.copies[key]
 	if sl == nil || sl.gen != wl.generation() {
 		allowed, forbidden, gen := wl.entries()
 		sl = &sanitizedList{gen: gen}
@@ -298,6 +304,17 @@ func (wl *WordList) sanitizedFor(c *Checker) *sanitizedList {
 		wl.copies[key] = sl
 	}
 	return sl
+}
+
+// copiesOf returns the sanitized copies of the lists for a whole text, so
+// that the words of the text do not ask for them one by one.
+func (c *Checker) copiesOf(lists []*WordList) []*sanitizedList {
+	if len(lists) == 0 {
+		return nil
+	}
+	c.dict.mu.Lock()
+	defer c.dict.mu.Unlock()
+	return c.sanitized(lists)
 }
 
 // sanitize returns the words in the form the dictionary looks words up, and
@@ -404,8 +421,9 @@ func (c *Checker) overlay(lists []*sanitizedList) func(word string) (allowed, fo
 // (BREAK) and after its input conversion (ICONV), which the list words pass
 // as well (see sanitizedList). The dictionary cannot take a word its
 // encoding lacks a character of, so the list words of that kind go to it as
-// stand-ins (see standIns).
-func (c *Checker) check(lists []*WordList, word string, token bool) bool {
+// stand-ins (see standIns). copies are the sanitized copies of the lists if
+// the caller has them (see copiesOf), else nil.
+func (c *Checker) check(lists []*WordList, copies []*sanitizedList, word string, token bool) bool {
 	d := c.dict
 	if len(lists) == 0 {
 		if token {
@@ -420,7 +438,9 @@ func (c *Checker) check(lists []*WordList, word string, token bool) bool {
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	copies := c.sanitized(lists)
+	if copies == nil {
+		copies = c.sanitized(lists)
+	}
 	standIn := false
 	if _, ok := d.in(word); !ok {
 		// the dictionary cannot hold the word: put stand-ins in the place
@@ -517,17 +537,18 @@ func capitalize(s string) string {
 // by a word list, or else as the dictionary decides. The dictionary looks
 // the words of the lists up like its own entries.
 func (c *Checker) Spell(word string) bool {
-	return c.check(c.snapshot(), word, false)
+	return c.check(c.snapshot(), nil, word, false)
 }
 
 // Suggest returns the dictionary's suggestions without the forbidden words,
 // followed by the closest allowed words of the word lists.
 func (c *Checker) Suggest(word string) []string {
 	lists := c.snapshot()
+	copies := c.copiesOf(lists)
 	var res []string
 	seen := map[string]bool{word: true}
 	for _, s := range c.dict.Suggest(word) {
-		if forbidden(lists, s) || seen[s] || (c.dict.Spell(s) && !c.check(lists, s, false)) {
+		if forbidden(lists, s) || seen[s] || (c.dict.Spell(s) && !c.check(lists, copies, s, false)) {
 			continue
 		}
 		seen[s] = true
@@ -618,9 +639,10 @@ func (c *Checker) CheckText(text string, opts ...TextOption) []Misspelling {
 	}
 	d := c.dict
 	lists := c.snapshot()
+	copies := c.copiesOf(lists)
 	var res []Misspelling
 	d.tokenize(text, o, func(t Token) {
-		if c.check(lists, t.Word, true) {
+		if c.check(lists, copies, t.Word, true) {
 			return
 		}
 		m := Misspelling{Token: t}

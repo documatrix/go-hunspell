@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"unicode/utf8"
+	"weak"
 )
 
 // LoadPersonal applies a personal dictionary in the format of the hunspell
@@ -65,6 +66,9 @@ type WordList struct {
 	allowed   map[string]struct{}
 	forbidden map[string]struct{}
 	gen       uint64 // counts the changes of the list
+	cmu       sync.Mutex
+	// weak keys: a list does not keep a dropped dictionary loaded
+	copies map[weak.Pointer[Dictionary]]*sanitizedList // guarded by cmu
 }
 
 // entries returns the words of the list and its change counter.
@@ -243,11 +247,9 @@ func (wl *WordList) Words() []string {
 // vocabulary and the words of one document. The word lists can be added and
 // removed at any time; the dictionary itself is not changed.
 type Checker struct {
-	dict   *Dictionary
-	mu     sync.RWMutex
-	lists  []*WordList
-	cmu    sync.Mutex
-	copies map[*WordList]*sanitizedList // guarded by cmu
+	dict  *Dictionary
+	mu    sync.RWMutex
+	lists []*WordList
 }
 
 // sanitizedList is the copy of a word list a checker looks words up in. It
@@ -257,42 +259,59 @@ type Checker struct {
 // dictionary takes for the same, such as a typographic and an ASCII
 // apostrophe. The list itself keeps the words as they were added: it may
 // belong to checkers of other dictionaries, and its words are suggested as
-// they are. The words the encoding cannot hold are left out (see standIns).
+// they are. The words the encoding cannot hold are kept aside as they were
+// added (see standIns).
 type sanitizedList struct {
-	gen                uint64
-	allowed, forbidden map[string]struct{}
+	gen                              uint64
+	allowed, forbidden               map[string]struct{}
+	foreignAllowed, foreignForbidden []string
 }
 
 // sanitized returns the sanitized copies of the lists, built again for the
 // lists that have changed. The caller holds the lock of the dictionary.
 func (c *Checker) sanitized(lists []*WordList) []*sanitizedList {
-	c.cmu.Lock()
-	defer c.cmu.Unlock()
 	res := make([]*sanitizedList, len(lists))
 	for i, wl := range lists {
-		sl := c.copies[wl]
-		if sl == nil || sl.gen != wl.generation() {
-			allowed, forbidden, gen := wl.entries()
-			sl = &sanitizedList{gen: gen, allowed: c.sanitize(allowed), forbidden: c.sanitize(forbidden)}
-			if c.copies == nil {
-				c.copies = map[*WordList]*sanitizedList{}
-			}
-			c.copies[wl] = sl
-		}
-		res[i] = sl
+		res[i] = wl.sanitizedFor(c)
 	}
 	return res
 }
 
-// sanitize returns the words in the form the dictionary looks words up.
-func (c *Checker) sanitize(words []string) map[string]struct{} {
-	res := make(map[string]struct{}, len(words))
+func (wl *WordList) sanitizedFor(c *Checker) *sanitizedList {
+	wl.cmu.Lock()
+	defer wl.cmu.Unlock()
+	key := weak.Make(c.dict)
+	sl := wl.copies[key]
+	if sl == nil || sl.gen != wl.generation() {
+		allowed, forbidden, gen := wl.entries()
+		sl = &sanitizedList{gen: gen}
+		sl.allowed, sl.foreignAllowed = c.sanitize(allowed)
+		sl.forbidden, sl.foreignForbidden = c.sanitize(forbidden)
+		if wl.copies == nil {
+			wl.copies = map[weak.Pointer[Dictionary]]*sanitizedList{}
+		}
+		for k := range wl.copies {
+			if k.Value() == nil {
+				delete(wl.copies, k)
+			}
+		}
+		wl.copies[key] = sl
+	}
+	return sl
+}
+
+// sanitize returns the words in the form the dictionary looks words up, and
+// the words its encoding cannot hold.
+func (c *Checker) sanitize(words []string) (res map[string]struct{}, foreign []string) {
+	res = make(map[string]struct{}, len(words))
 	for _, w := range words {
 		if enc, ok := c.dict.in(w); ok {
 			res[c.dict.h.OverlayForm(enc)] = struct{}{}
+		} else {
+			foreign = append(foreign, w)
 		}
 	}
-	return res
+	return res, foreign
 }
 
 // NewChecker returns a checker of the dictionary with the given word lists.
@@ -317,9 +336,6 @@ func (c *Checker) RemoveWordList(wl *WordList) {
 	for i, l := range c.lists {
 		if l == wl {
 			c.lists = append(c.lists[:i], c.lists[i+1:]...)
-			c.cmu.Lock()
-			delete(c.copies, wl)
-			c.cmu.Unlock()
 			return
 		}
 	}
@@ -328,7 +344,13 @@ func (c *Checker) RemoveWordList(wl *WordList) {
 func (c *Checker) snapshot() []*WordList {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	return append([]*WordList(nil), c.lists...)
+	res := make([]*WordList, 0, len(c.lists))
+	for _, wl := range c.lists {
+		if wl != nil {
+			res = append(res, wl)
+		}
+	}
+	return res
 }
 
 // formVerdict is the verdict of the word lists on a word as it is written:
@@ -396,16 +418,17 @@ func (c *Checker) check(lists []*WordList, word string, token bool) bool {
 	if correct, decided := formVerdict(lists, word); decided {
 		return correct
 	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	copies := c.sanitized(lists)
 	standIn := false
 	if _, ok := d.in(word); !ok {
 		// the dictionary cannot hold the word: put stand-ins in the place
 		// of the list words which its encoding lacks, so that it decides
 		// the rest of the word (dots, break points) as usual
-		word, standIn = standIns(d, lists, word)
+		word, standIn = standIns(copies, word)
 	}
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	overlay := c.overlay(c.sanitized(lists))
+	overlay := c.overlay(copies)
 	if standIn {
 		lookup := overlay
 		overlay = func(w string) (bool, bool) {
@@ -437,7 +460,7 @@ const (
 // standIns replaces the list words in word which the dictionary encoding
 // cannot hold, in the forms a text may have them (as written, capitalized,
 // upper case), the longest first.
-func standIns(d *Dictionary, lists []*WordList, word string) (string, bool) {
+func standIns(lists []*sanitizedList, word string) (string, bool) {
 	type found struct{ form, standIn string }
 	var all []found
 	if strings.ContainsAny(word, allowedStandIn+forbiddenStandIn) {
@@ -445,24 +468,18 @@ func standIns(d *Dictionary, lists []*WordList, word string) (string, bool) {
 	}
 	add := func(w, standIn string) {
 		for _, form := range []string{w, capitalize(w), strings.ToUpper(w)} {
-			if !strings.Contains(word, form) {
-				continue
+			if strings.Contains(word, form) {
+				all = append(all, found{form, standIn})
 			}
-			if _, ok := d.in(w); ok {
-				return
-			}
-			all = append(all, found{form, standIn})
 		}
 	}
-	for _, wl := range lists {
-		wl.mu.RLock()
-		for w := range wl.forbidden {
+	for _, sl := range lists {
+		for _, w := range sl.foreignForbidden {
 			add(w, forbiddenStandIn)
 		}
-		for w := range wl.allowed {
+		for _, w := range sl.foreignAllowed {
 			add(w, allowedStandIn)
 		}
-		wl.mu.RUnlock()
 	}
 	sortStable(all, func(a, b found) bool {
 		return len(a.form) > len(b.form) || (len(a.form) == len(b.form) && a.standIn > b.standIn)

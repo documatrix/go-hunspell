@@ -1502,6 +1502,56 @@ func TestCheckerListChangesAndSharedLists(t *testing.T) {
 	spellAll(t, c1, map[string]bool{"Kubernetes.": true, "gopher-house": true})
 }
 
+// A list that failed to load is nil; a checker ignores it.
+func TestCheckerNilWordList(t *testing.T) {
+	d, err := OpenBytes([]byte("SET UTF-8\nWORDCHARS .-\n"), []byte("2\nhouse\nand\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	missing, err := NewWordListFile(filepath.Join(t.TempDir(), "missing.txt"))
+	if err == nil {
+		t.Fatal("NewWordListFile of a missing file: no error")
+	}
+	c := NewChecker(d, missing)
+	c.AddWordList(nil)
+	spellAll(t, c, map[string]bool{"house": true, "house.": true, "huose": false})
+	if got := misspelled(c, "house and huose"); !reflect.DeepEqual(got, []string{"huose"}) {
+		t.Errorf("CheckText = %q", got)
+	}
+	c.Suggest("huose")
+}
+
+// The copy of a list for a dictionary outlives the checker, so that
+// Cache.Check does not convert the list again on every call.
+func TestCheckerSharesListCopies(t *testing.T) {
+	const aff, dic = "SET UTF-8\nWORDCHARS .-\n", "2\nhouse\nand\n"
+	d, c1 := checkerFor(t, aff, dic, []string{"Kubernetes"}, nil)
+	wl := c1.snapshot()[0]
+	copyOf := func(c *Checker) *sanitizedList {
+		c.dict.mu.Lock()
+		defer c.dict.mu.Unlock()
+		return c.sanitized([]*WordList{wl})[0]
+	}
+	first := copyOf(c1)
+	if copyOf(NewChecker(d, wl)) != first {
+		t.Error("a second checker of the dictionary built another copy of the list")
+	}
+	other, err := OpenBytes([]byte(aff), []byte(dic))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if copyOf(NewChecker(other, wl)) == first {
+		t.Error("another dictionary got the copy of the first one")
+	}
+	if copyOf(c1) != first {
+		t.Error("the copy for another dictionary replaced the first one")
+	}
+	wl.Add("gopher")
+	if copyOf(c1) == first {
+		t.Error("the copy was not built again after a change of the list")
+	}
+}
+
 // Checks of a checker, checks of its dictionary and changes of the lists run
 // at the same time: the dictionary never sees the word lists, and the checker
 // sees each change. Run with -race.

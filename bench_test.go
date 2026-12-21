@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -140,5 +141,48 @@ func BenchmarkCheckText(b *testing.B) {
 	b.ReportAllocs()
 	for b.Loop() {
 		d.CheckText(text)
+	}
+}
+
+func benchWordList(n int) *WordList {
+	wl := &WordList{}
+	for i := range n {
+		wl.Add("Product" + strconv.Itoa(i) + "name")
+	}
+	return wl
+}
+
+// A cache checks every text with a new Checker.
+func BenchmarkCacheCheckWordList(b *testing.B) {
+	base := benchBase()
+	load := func() (aff, dic []byte, err error) {
+		if aff, err = os.ReadFile(base + ".aff"); err != nil {
+			return nil, nil, err
+		}
+		dic, err = os.ReadFile(base + ".dic")
+		return aff, dic, err
+	}
+	cache := NewCache()
+	lists := []*WordList{benchWordList(10000)}
+	text := strings.Join(benchWords(b, "good")[:200], " ")
+	for b.Loop() {
+		if _, err := cache.Check("bench", "1", load, text, lists); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+// Words the encoding of the dictionary lacks a letter of, with a large list.
+func BenchmarkCheckerForeignWords(b *testing.B) {
+	d, err := OpenBytes([]byte("SET ISO8859-1\nWORDCHARS .-\n"), []byte("2\nhouse\nand\n"))
+	if err != nil {
+		b.Fatal(err)
+	}
+	wl := benchWordList(10000)
+	wl.Add("Dvořák")
+	c := NewChecker(d, wl)
+	text := strings.Repeat("house and house and ", 50) + "Jovanović, Yılmaz and Dvořák."
+	for b.Loop() {
+		c.CheckText(text)
 	}
 }
